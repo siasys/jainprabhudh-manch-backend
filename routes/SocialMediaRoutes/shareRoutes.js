@@ -4,6 +4,7 @@ const rateLimit = require("express-rate-limit");
 const {
   getPublicPost,
   getShareMeta,
+  getMorePosts,
 } = require("../../controller/SocialMediaControllers/shareController");
 const { optionalAuth } = require("../../middlewares/optionalAuth");
 
@@ -34,7 +35,21 @@ const metaLimiter = rateLimit({
   },
 });
 
+// ✅ NEW: "More from Jaintva" — scroll par har page ek call
+const moreLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many requests. Please try again later.",
+  },
+});
+
 router.get("/post/:postId", publicPostLimiter, optionalAuth, getPublicPost);
+// ✅ NEW: shared post ke neeche "More from Jaintva" (scroll par agli posts)
+router.get("/post/:postId/more", moreLimiter, optionalAuth, getMorePosts);
 router.get("/meta/:postId", metaLimiter, getShareMeta);
 
 module.exports = router;

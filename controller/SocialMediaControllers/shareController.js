@@ -291,7 +291,260 @@ const getShareMeta = asyncHandler(async (req, res) => {
   });
 });
 
+// ─────────────────────────────────────────────
+// ✅ NEW (Share): "More from Jaintva" — shared post ke neeche aur posts/reels
+// GET /api/share/post/:postId/more?exclude=id1,id2&limit=10   (optionalAuth)
+//
+// Logic:
+//  1. Shared post reel hai → reels, warna normal posts (same type)
+//  2. Pehle page par usi user ki 3 posts
+//  3. Phir popular posts: pichle 30 din, score = likes + comments×2 + shares×3,
+//     top 100 me se random (list 10 min cache me rehti hai)
+//  4. Login wale ke liye popular khatam → nayi posts (latest)
+//  5. Guest ko max 12 posts, phir loginRequired
+//  6. Sirf public: private / band account / hidden / scheduled nahi
+// ─────────────────────────────────────────────
+const MORE_PAGE_SIZE = 10;
+const MORE_GUEST_LIMIT = 12;
+const MORE_MAX_TOTAL = 150; // login wale ke liye bhi ek hadd (bahut lamba scroll na ho)
+const MORE_AUTHOR_COUNT = 3;
+const MORE_POOL_SIZE = 100;
+const MORE_POOL_DAYS = 30;
+const MORE_POOL_MIN = 30; // 30 din me itni bhi na ho to saari posts me se
+const MORE_POOL_TTL = 10 * 60 * 1000; // 10 min cache
+const MORE_MAX_EXCLUDE = 200;
+
+const morePoolCache = { reel: null, post: null }; // { at, ids }
+
+const REEL_MATCH = { postType: "media", "media.0.type": "video" };
+const moreTypeMatch = (reel) => (reel ? REEL_MATCH : { $nor: [REEL_MATCH] });
+
+const arrSize = (field) => ({
+  $cond: [{ $isArray: field }, { $size: field }, 0],
+});
+
+const shuffle = (arr) => {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+
+// Popular posts ki IDs (score ke hisaab se top 100) — memory cache
+const getPopularPool = async (reel) => {
+  const key = reel ? "reel" : "post";
+  const cached = morePoolCache[key];
+  if (cached && Date.now() - cached.at < MORE_POOL_TTL) return cached.ids;
+
+  const run = (since) =>
+    Post.aggregate([
+      {
+        $match: {
+          ...moreTypeMatch(reel),
+          isHidden: { $ne: true },
+          ...(since ? { createdAt: { $gte: since } } : {}),
+        },
+      },
+      {
+        $project: {
+          createdAt: 1,
+          score: {
+            $add: [
+              arrSize("$likes"),
+              { $multiply: [arrSize("$comments"), 2] },
+              {
+                $multiply: [
+                  {
+                    $convert: {
+                      input: "$shareCount",
+                      to: "double",
+                      onError: 0,
+                      onNull: 0,
+                    },
+                  },
+                  3,
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { $sort: { score: -1, createdAt: -1 } },
+      { $limit: MORE_POOL_SIZE },
+    ]);
+
+  let rows = await run(
+    new Date(Date.now() - MORE_POOL_DAYS * 24 * 60 * 60 * 1000),
+  );
+  if (rows.length < MORE_POOL_MIN) rows = await run(null);
+
+  const ids = rows.map((r) => r._id.toString());
+  morePoolCache[key] = { at: Date.now(), ids };
+  return ids;
+};
+
+// Feed card ke liye halka data (likes/voters ki IDs nahi)
+const buildMoreItem = (post, counts) => ({
+  _id: post._id,
+  contentType: isReel(post) ? "reel" : "post",
+  postType: post.postType,
+  type: post.type || null,
+  caption: cleanText(post.caption || "", 500),
+  media: (post.media || []).slice(0, 1).map((m) => ({
+    url: m.url,
+    type: m.type,
+    thumbnail: m.thumbnail || null,
+  })),
+  poll: buildPoll(post),
+  author: buildAuthor(post),
+  likeCount: counts?.likeCount || 0,
+  commentCount: counts?.commentCount || 0,
+  createdAt: post.createdAt,
+});
+
+// IDs → posts (same order), private / band / hidden / scheduled hata kar
+const loadMoreItems = async (ids) => {
+  if (!ids.length) return [];
+  const objIds = ids.map((id) => new mongoose.Types.ObjectId(id));
+
+  const [docs, counts] = await Promise.all([
+    // find() → postModel ka pre-find hook scheduled posts hata deta hai
+    Post.find({ _id: { $in: objIds } })
+      .select("-comments -likes -votedUsers")
+      .populate("user", USER_FIELDS)
+      .populate("sanghId", "name sanghImage")
+      .populate("panchId", "name sanghImage")
+      .lean(),
+    Post.aggregate([
+      { $match: { _id: { $in: objIds } } },
+      {
+        $project: {
+          likeCount: arrSize("$likes"),
+          commentCount: arrSize("$comments"),
+        },
+      },
+    ]),
+  ]);
+
+  const countMap = new Map(counts.map((c) => [c._id.toString(), c]));
+  const byId = new Map();
+  docs.forEach((p) => {
+    if (!p || !p.user) return;
+    if (p.isHidden === true) return;
+    if (p.user.accountStatus === "deactivated") return;
+    if (p.user.isPrivate === true) return;
+    byId.set(p._id.toString(), p);
+  });
+
+  return ids
+    .map((id) => byId.get(id))
+    .filter(Boolean)
+    .map((p) => buildMoreItem(p, countMap.get(p._id.toString())));
+};
+
+const getMorePosts = asyncHandler(async (req, res) => {
+  const { postId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(postId)) {
+    return res
+      .status(404)
+      .json({ success: false, status: "not_found", message: "Post not found" });
+  }
+
+  const isLoggedIn = !!req.viewer;
+
+  const limit = Math.min(
+    Math.max(parseInt(req.query.limit, 10) || MORE_PAGE_SIZE, 1),
+    20,
+  );
+
+  // Jo posts dikh chuki hain (web bhejta hai) — dobara nahi aayengi
+  const exclude = new Set(
+    String(req.query.exclude || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      .slice(0, MORE_MAX_EXCLUDE),
+  );
+  exclude.delete(postId.toString());
+  const shownCount = exclude.size;
+  exclude.add(postId.toString());
+
+  const maxTotal = isLoggedIn ? MORE_MAX_TOTAL : MORE_GUEST_LIMIT;
+  if (shownCount >= maxTotal) {
+    return res.status(200).json({
+      success: true,
+      data: { posts: [], hasMore: false, loginRequired: !isLoggedIn },
+    });
+  }
+  const pageSize = Math.min(limit, maxTotal - shownCount);
+
+  const base = await Post.findById(postId).select("user postType media").lean();
+  if (!base) {
+    return res
+      .status(404)
+      .json({ success: false, status: "not_found", message: "Post not found" });
+  }
+  const reel = isReel(base);
+  const want = pageSize * 2; // kuch posts filter me hat sakti hain, isliye zyada
+
+  const candidates = [];
+  const pushIds = (ids) => {
+    for (const id of ids) {
+      if (candidates.length >= want) break;
+      if (!exclude.has(id) && !candidates.includes(id)) candidates.push(id);
+    }
+  };
+  const notIn = () =>
+    [...exclude, ...candidates].map((id) => new mongoose.Types.ObjectId(id));
+
+  // 1) Pehle page par usi user ki posts
+  if (shownCount === 0 && base.user) {
+    const authorPosts = await Post.find({
+      user: base.user,
+      _id: { $nin: notIn() },
+      ...moreTypeMatch(reel),
+    })
+      .sort({ createdAt: -1 })
+      .limit(MORE_AUTHOR_COUNT)
+      .select("_id")
+      .lean();
+    pushIds(authorPosts.map((p) => p._id.toString()));
+  }
+
+  // 2) Popular posts (random order)
+  const pool = await getPopularPool(reel);
+  pushIds(shuffle(pool));
+
+  // 3) Login wale ke liye popular khatam → latest posts
+  if (isLoggedIn && candidates.length < want) {
+    const recent = await Post.find({
+      _id: { $nin: notIn() },
+      ...moreTypeMatch(reel),
+    })
+      .sort({ createdAt: -1 })
+      .limit(want - candidates.length)
+      .select("_id")
+      .lean();
+    pushIds(recent.map((p) => p._id.toString()));
+  }
+
+  const posts = (await loadMoreItems(candidates)).slice(0, pageSize);
+  const total = shownCount + posts.length;
+
+  return res.status(200).json({
+    success: true,
+    data: {
+      posts,
+      hasMore: posts.length > 0 && posts.length >= pageSize && total < maxTotal,
+      loginRequired: !isLoggedIn && total >= MORE_GUEST_LIMIT,
+    },
+  });
+});
+
 module.exports = {
   getPublicPost,
   getShareMeta,
+  getMorePosts,
 };
