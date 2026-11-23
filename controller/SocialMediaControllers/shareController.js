@@ -444,6 +444,46 @@ const loadMoreItems = async (ids) => {
     .map((p) => buildMoreItem(p, countMap.get(p._id.toString())));
 };
 
+// Login user ke liye poora post (feed jaisa) — web par asli PostCard
+// (like / comment / share / save wahi se) dikhta hai
+const loadFullPosts = async (ids) => {
+  if (!ids.length) return [];
+  const objIds = ids.map((id) => new mongoose.Types.ObjectId(id));
+
+  const docs = await Post.find({ _id: { $in: objIds } })
+    .select("-votedUsers")
+    .populate("user", USER_FIELDS)
+    .populate("sanghId", "name sanghImage")
+    .populate("panchId", "name sanghImage")
+    // strictPopulate:false → schema me field na ho to error nahi
+    .populate({
+      path: "collaborators.user",
+      select: COMMENT_USER_FIELDS,
+      strictPopulate: false,
+    })
+    .populate({
+      path: "taggedUsers",
+      select: COMMENT_USER_FIELDS,
+      strictPopulate: false,
+    })
+    .lean();
+
+  const byId = new Map();
+  docs.forEach((p) => {
+    if (!p || !p.user) return;
+    if (p.isHidden === true) return;
+    if (p.user.accountStatus === "deactivated") return;
+    if (p.user.isPrivate === true) return;
+    // Comments ka poora data nahi — sirf IDs (card par sirf ginti dikhti hai)
+    p.comments = (p.comments || [])
+      .filter((c) => c && !c.isHidden && !c.isDeleted)
+      .map((c) => c._id);
+    byId.set(p._id.toString(), p);
+  });
+
+  return ids.map((id) => byId.get(id)).filter(Boolean);
+};
+
 const getMorePosts = asyncHandler(async (req, res) => {
   const { postId } = req.params;
   if (!mongoose.Types.ObjectId.isValid(postId)) {
@@ -530,7 +570,10 @@ const getMorePosts = asyncHandler(async (req, res) => {
     pushIds(recent.map((p) => p._id.toString()));
   }
 
-  const posts = (await loadMoreItems(candidates)).slice(0, pageSize);
+  // Login → poora post (asli card), guest → halka preview
+  const posts = (
+    await (isLoggedIn ? loadFullPosts(candidates) : loadMoreItems(candidates))
+  ).slice(0, pageSize);
   const total = shownCount + posts.length;
 
   return res.status(200).json({
