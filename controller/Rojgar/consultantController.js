@@ -1,0 +1,684 @@
+// controller/Rojgar/consultantController.js
+// NEW: Consultant module ki APIs (card, list, booking, session, review, saved, call request).
+// Payment gateway abhi nahi hai — price sirf dikhane ke liye save hota hai, paymentStatus = "free_test".
+const crypto = require("crypto");
+const mongoose = require("mongoose");
+const {
+  Consultant,
+  ConsultantBooking,
+  ConsultantSession,
+  ConsultantReview,
+  ConsultantFavourite,
+  ConsultantCallRequest,
+} = require("../../model/Rojgar Modal/ConsultantCallModel");
+const ConsultantCall = require("../../model/Rojgar Modal/ConsultantCallModel");
+const Notification = require("../../model/SocialMediaModels/notificationModel");
+const User = require("../../model/UserRegistrationModels/userModel");
+const { convertS3UrlToCDN } = require("../../utils/s3Utils");
+
+// ---------- Frontend consultantData.js jaisa hi (dono jagah same rakhna) ----------
+const CALL_PACKAGES = [
+  { id: "quick", label: "Quick call", price: 50, minutes: 5 },
+  { id: "focus", label: "Focused call", price: 100, minutes: 10 },
+  { id: "deep", label: "Deep dive", price: 200, minutes: 20 },
+];
+const CHAT_PACKAGES = [
+  { id: "chat-1", label: "Quick chat", price: 50, days: 1 },
+  { id: "chat-3", label: "Guided chat", price: 100, days: 3 },
+  { id: "chat-7", label: "Full support", price: 200, days: 7 },
+];
+const TIME_SLOTS = ["09:00", "10:30", "12:00", "14:00", "16:00", "18:00"];
+const CATEGORIES = [
+  "Career",
+  "Legal",
+  "Finance",
+  "Wellness",
+  "Education",
+  "Technology",
+];
+const RESPONSE_TIMES = ["5 min", "10 min", "15 min", "30 min"];
+const RATES = [1, 1.2, 1.4];
+const TONES = ["rose", "indigo", "emerald", "amber", "violet", "sky"];
+const CALL_REQUEST_MINUTES = 10; // room bhi 10 min me expire hota hai
+
+const isId = (v) => mongoose.Types.ObjectId.isValid(String(v || ""));
+const same = (a, b) => !!a && !!b && String(a) === String(b);
+const txt = (v, max) =>
+  String(v ?? "")
+    .trim()
+    .slice(0, max);
+const list = (v, maxItems, maxLen) => {
+  const arr = Array.isArray(v) ? v : String(v || "").split(",");
+  return [...new Set(arr.map((x) => txt(x, maxLen)).filter(Boolean))].slice(
+    0,
+    maxItems,
+  );
+};
+const priceFor = (base, multiplier) =>
+  Math.round((base * (Number(multiplier) || 1)) / 10) * 10;
+const cdn = (url) => (url ? convertS3UrlToCDN(url) : "");
+const fail = (res, status, message) =>
+  res.status(status).json({ success: false, message });
+const serverError = (res, label, error) => {
+  console.error(`${label}:`, error);
+  return res.status(500).json({ success: false, message: error.message });
+};
+
+// Notification fail ho to request nahi rukti (FCM post-save hook se jata hai)
+const notify = async (data) => {
+  try {
+    await Notification.create(data);
+  } catch (e) {
+    console.error("consultant notification error:", e.message);
+  }
+};
+
+// Login user ka naam (notification / booking me dikhane ke liye)
+const nameOf = async (req) => {
+  if (req.user?.fullName) return txt(req.user.fullName, 80);
+  try {
+    const u = await User.findById(req.userId).select("fullName").lean();
+    return txt(u?.fullName, 80);
+  } catch {
+    return "";
+  }
+};
+
+const userView = (u) =>
+  u && u._id
+    ? {
+        _id: u._id,
+        fullName: u.fullName || "",
+        profilePicture: cdn(u.profilePicture),
+      }
+    : null;
+
+const consultantView = (c) => ({
+  ...c,
+  user: userView(c.user) || (c.user ? { _id: c.user } : null),
+});
+
+const findActiveConsultant = (id) =>
+  isId(id) ? Consultant.findOne({ _id: id, active: true }).lean() : null;
+
+// Rating dobara nikal kar card par save
+const recalcRating = async (consultantId) => {
+  const [stats] = await ConsultantReview.aggregate([
+    {
+      $match: { consultant: new mongoose.Types.ObjectId(String(consultantId)) },
+    },
+    { $group: { _id: null, avg: { $avg: "$rating" }, count: { $sum: 1 } } },
+  ]);
+  const ratingAvg = stats ? Math.round(stats.avg * 10) / 10 : 0;
+  const ratingCount = stats ? stats.count : 0;
+  await Consultant.findByIdAndUpdate(consultantId, { ratingAvg, ratingCount });
+  return { ratingAvg, ratingCount };
+};
+
+// "2026-11-28" -> din ka farak aaj se (UTC)
+const dayDiff = (dateKey) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return NaN;
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const target = Date.UTC(y, m - 1, d);
+  const now = new Date();
+  const today = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate(),
+  );
+  return Math.round((target - today) / 86400000);
+};
+
+// ================= LIST (public) =================
+// GET /consultants
+exports.listConsultants = async (req, res) => {
+  try {
+    const docs = await Consultant.find({ active: true })
+      .populate("user", "fullName profilePicture")
+      .sort({ online: -1, ratingAvg: -1, createdAt: -1 })
+      .limit(300)
+      .lean();
+    // jis user ka account delete ho gaya uska card mat dikhao
+    const data = docs.filter((c) => c.user && c.user._id).map(consultantView);
+    res.status(200).json({ success: true, count: data.length, data });
+  } catch (error) {
+    serverError(res, "List Consultants Error", error);
+  }
+};
+
+// ================= MY CARD =================
+// GET /consultants/me
+exports.getMyConsultant = async (req, res) => {
+  try {
+    const doc = await Consultant.findOne({ user: req.userId })
+      .populate("user", "fullName profilePicture")
+      .lean();
+    res
+      .status(200)
+      .json({ success: true, data: doc ? consultantView(doc) : null });
+  } catch (error) {
+    serverError(res, "Get My Consultant Error", error);
+  }
+};
+
+// PUT /consultants/me  — card banao ya edit karo
+exports.saveMyConsultant = async (req, res) => {
+  try {
+    const b = req.body || {};
+    const name = txt(b.name, 80);
+    const role = txt(b.role, 80);
+    const bio = txt(b.bio, 1000);
+    const experience = Number(b.experience);
+    const languages = list(b.languages, 8, 30);
+    const tags = list(b.tags, 10, 40);
+
+    if (!name || !role) return fail(res, 400, "Name and role are required.");
+    if (!Number.isInteger(experience) || experience < 1 || experience > 60)
+      return fail(res, 400, "Enter experience between 1 and 60 years.");
+    if (bio.length < 20)
+      return fail(res, 400, "Write at least 20 characters in the bio.");
+    if (!languages.length || !tags.length)
+      return fail(res, 400, "Add at least one language and one speciality.");
+
+    const update = {
+      name,
+      role,
+      bio,
+      experience,
+      languages,
+      tags,
+      category: CATEGORIES.includes(b.category) ? b.category : "Career",
+      responseTime: RESPONSE_TIMES.includes(b.responseTime)
+        ? b.responseTime
+        : "10 min",
+      rateMultiplier: RATES.includes(Number(b.rateMultiplier))
+        ? Number(b.rateMultiplier)
+        : 1,
+      online: b.online !== false && b.online !== "false",
+      active: true,
+    };
+
+    const saved = await Consultant.findOneAndUpdate(
+      { user: req.userId },
+      {
+        $set: update,
+        $setOnInsert: {
+          user: req.userId,
+          tone: TONES.includes(b.tone)
+            ? b.tone
+            : TONES[Math.floor(Math.random() * TONES.length)],
+        },
+      },
+      {
+        new: true,
+        upsert: true,
+        runValidators: true,
+        setDefaultsOnInsert: true,
+      },
+    )
+      .populate("user", "fullName profilePicture")
+      .lean();
+
+    res
+      .status(200)
+      .json({
+        success: true,
+        message: "Consultant card saved.",
+        data: consultantView(saved),
+      });
+  } catch (error) {
+    serverError(res, "Save Consultant Error", error);
+  }
+};
+
+// DELETE /consultants/me — card hatao, aane wali bookings cancel, saved list se hatao
+exports.deleteMyConsultant = async (req, res) => {
+  try {
+    const doc = await Consultant.findOne({ user: req.userId });
+    if (!doc) return fail(res, 404, "Consultant card not found.");
+
+    const upcoming = await ConsultantBooking.find({
+      consultant: doc._id,
+      status: "confirmed",
+    })
+      .select("user")
+      .lean();
+    await Promise.all([
+      ConsultantBooking.updateMany(
+        { consultant: doc._id, status: "confirmed" },
+        { status: "cancelled" },
+      ),
+      ConsultantFavourite.deleteMany({ consultant: doc._id }),
+      ConsultantReview.deleteMany({ consultant: doc._id }),
+      ConsultantCallRequest.deleteMany({ consultant: doc._id }),
+    ]);
+    await doc.deleteOne();
+
+    upcoming.forEach((bk) =>
+      notify({
+        senderId: req.userId,
+        receiverId: bk.user,
+        type: "consultant_booking",
+        message: `Your booking with ${doc.name} was cancelled.`,
+      }),
+    );
+
+    res
+      .status(200)
+      .json({ success: true, message: "Consultant card deleted." });
+  } catch (error) {
+    serverError(res, "Delete Consultant Error", error);
+  }
+};
+
+// ================= MY ACTIVITY =================
+// GET /consultants/me/activity — saved, meri bookings, mere sessions, mere paas aayi bookings
+exports.getMyActivity = async (req, res) => {
+  try {
+    const me = req.userId;
+    const [favs, bookings, incomingBookings, sessions] = await Promise.all([
+      ConsultantFavourite.find({ user: me }).select("consultant").lean(),
+      ConsultantBooking.find({ user: me, status: "confirmed" })
+        .sort({ dateKey: 1, time: 1 })
+        .lean(),
+      ConsultantBooking.find({ consultantUser: me, status: "confirmed" })
+        .sort({ dateKey: 1, time: 1 })
+        .lean(),
+      ConsultantSession.find({ user: me })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean(),
+    ]);
+    res.status(200).json({
+      success: true,
+      favourites: favs.map((f) => String(f.consultant)),
+      bookings,
+      incomingBookings,
+      sessions,
+    });
+  } catch (error) {
+    serverError(res, "Consultant Activity Error", error);
+  }
+};
+
+// ================= SAVED =================
+// POST /consultants/:id/favourite — toggle
+exports.toggleFavourite = async (req, res) => {
+  try {
+    const c = await findActiveConsultant(req.params.id);
+    if (!c) return fail(res, 404, "Consultant not found.");
+    const removed = await ConsultantFavourite.findOneAndDelete({
+      user: req.userId,
+      consultant: c._id,
+    });
+    if (!removed) {
+      try {
+        await ConsultantFavourite.create({
+          user: req.userId,
+          consultant: c._id,
+        });
+      } catch (e) {
+        if (e?.code !== 11000) throw e;
+      }
+    }
+    res.status(200).json({ success: true, saved: !removed });
+  } catch (error) {
+    serverError(res, "Toggle Favourite Error", error);
+  }
+};
+
+// ================= BOOKING =================
+// POST /consultants/:id/bookings  body: { packageId, dateKey, time, reminder }
+exports.createBooking = async (req, res) => {
+  try {
+    const c = await findActiveConsultant(req.params.id);
+    if (!c) return fail(res, 404, "Consultant not found.");
+    if (same(c.user, req.userId))
+      return fail(res, 400, "You cannot book your own consultant card.");
+
+    const pkg = CALL_PACKAGES.find((p) => p.id === req.body?.packageId);
+    const dateKey = String(req.body?.dateKey || "");
+    const time = String(req.body?.time || "");
+    const diff = dayDiff(dateKey);
+    if (!pkg) return fail(res, 400, "Choose a valid package.");
+    if (!TIME_SLOTS.includes(time))
+      return fail(res, 400, "Choose a valid time slot.");
+    // timezone ke liye 1 din aage-peeche chalega, booking 7 din tak
+    if (!(diff >= -1 && diff <= 7))
+      return fail(res, 400, "Choose a date within the next 7 days.");
+
+    const userName = await nameOf(req);
+    const booking = await ConsultantBooking.create({
+      consultant: c._id,
+      consultantUser: c.user,
+      consultantName: c.name,
+      user: req.userId,
+      userName,
+      dateKey,
+      time,
+      packageId: pkg.id,
+      packageLabel: pkg.label,
+      minutes: pkg.minutes,
+      price: priceFor(pkg.price, c.rateMultiplier),
+      reminder: req.body?.reminder !== false,
+    });
+
+    notify({
+      senderId: req.userId,
+      receiverId: c.user,
+      type: "consultant_booking",
+      message: `${userName || "Someone"} booked a ${pkg.minutes} min call with you on ${dateKey} at ${time}.`,
+    });
+
+    res
+      .status(201)
+      .json({ success: true, message: "Booking confirmed.", data: booking });
+  } catch (error) {
+    if (error?.code === 11000)
+      return fail(
+        res,
+        409,
+        "This slot is already booked. Choose another time.",
+      );
+    serverError(res, "Create Booking Error", error);
+  }
+};
+
+// PATCH /consultants/bookings/:bookingId  body: { reminder } ya { status: "cancelled" }
+// customer ya consultant dono kar sakte hai
+exports.updateBooking = async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    if (!isId(bookingId)) return fail(res, 400, "Invalid booking id.");
+    const bk = await ConsultantBooking.findById(bookingId);
+    if (!bk) return fail(res, 404, "Booking not found.");
+    const isCustomer = same(bk.user, req.userId);
+    const isConsultant = same(bk.consultantUser, req.userId);
+    if (!isCustomer && !isConsultant)
+      return fail(res, 403, "You can only change your own bookings.");
+
+    if (req.body?.reminder !== undefined && isCustomer)
+      bk.reminder = !!req.body.reminder;
+    const cancelling =
+      req.body?.status === "cancelled" && bk.status === "confirmed";
+    if (cancelling) bk.status = "cancelled";
+    await bk.save();
+
+    if (cancelling) {
+      notify({
+        senderId: req.userId,
+        receiverId: isCustomer ? bk.consultantUser : bk.user,
+        type: "consultant_booking",
+        message: `Booking on ${bk.dateKey} at ${bk.time} was cancelled.`,
+      });
+    }
+    res
+      .status(200)
+      .json({
+        success: true,
+        message: cancelling ? "Booking cancelled." : "Booking updated.",
+        data: bk,
+      });
+  } catch (error) {
+    serverError(res, "Update Booking Error", error);
+  }
+};
+
+// ================= SESSION RECORD =================
+// POST /consultants/:id/sessions  body: { kind: "call"|"chat", packageId, usedSeconds, reason, notes, bookingId }
+exports.recordSession = async (req, res) => {
+  try {
+    const c = await findActiveConsultant(req.params.id);
+    if (!c) return fail(res, 404, "Consultant not found.");
+    if (same(c.user, req.userId))
+      return fail(res, 400, "You cannot start a session with yourself.");
+
+    const kind = req.body?.kind === "chat" ? "chat" : "call";
+    const pkg = (kind === "chat" ? CHAT_PACKAGES : CALL_PACKAGES).find(
+      (p) => p.id === req.body?.packageId,
+    );
+    if (!pkg) return fail(res, 400, "Choose a valid package.");
+
+    const maxSeconds = kind === "call" ? pkg.minutes * 60 : 0;
+    const usedSeconds = Math.min(
+      Math.max(0, Math.floor(Number(req.body?.usedSeconds) || 0)),
+      maxSeconds,
+    );
+
+    let booking = null;
+    if (isId(req.body?.bookingId)) {
+      booking = await ConsultantBooking.findOneAndUpdate(
+        {
+          _id: req.body.bookingId,
+          user: req.userId,
+          consultant: c._id,
+          status: "confirmed",
+        },
+        { status: "completed" },
+        { new: true },
+      );
+    }
+
+    const session = await ConsultantSession.create({
+      consultant: c._id,
+      consultantUser: c.user,
+      consultantName: c.name,
+      user: req.userId,
+      kind,
+      booking: booking?._id || null,
+      packageId: pkg.id,
+      packageLabel: pkg.label,
+      minutes: kind === "chat" ? pkg.days : pkg.minutes,
+      usedSeconds,
+      reason: txt(req.body?.reason, 20),
+      notes: txt(req.body?.notes, 1000),
+      price: priceFor(pkg.price, kind === "call" ? c.rateMultiplier : 1),
+    });
+
+    if (kind === "call" && usedSeconds > 0) {
+      await Consultant.updateOne(
+        { _id: c._id },
+        { $inc: { completedCalls: 1 } },
+      );
+    }
+    res.status(201).json({ success: true, data: session });
+  } catch (error) {
+    serverError(res, "Record Session Error", error);
+  }
+};
+
+// ================= REVIEWS =================
+// GET /consultants/:id/reviews (public)
+exports.getReviews = async (req, res) => {
+  try {
+    if (!isId(req.params.id)) return fail(res, 400, "Invalid consultant id.");
+    const reviews = await ConsultantReview.find({ consultant: req.params.id })
+      .populate("reviewer", "fullName profilePicture")
+      .sort({ updatedAt: -1 })
+      .limit(100)
+      .lean();
+    res.status(200).json({
+      success: true,
+      data: reviews.map((r) => ({ ...r, reviewer: userView(r.reviewer) })),
+    });
+  } catch (error) {
+    serverError(res, "Consultant Reviews Error", error);
+  }
+};
+
+// POST /consultants/:id/reviews  body: { rating, comment, sessionId } — sirf jisne session kiya ho
+exports.addReview = async (req, res) => {
+  try {
+    const c = await findActiveConsultant(req.params.id);
+    if (!c) return fail(res, 404, "Consultant not found.");
+    if (same(c.user, req.userId))
+      return fail(res, 400, "You cannot review yourself.");
+
+    const rating = Number(req.body?.rating);
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5)
+      return fail(res, 400, "Rating must be between 1 and 5.");
+    const hadSession = await ConsultantSession.exists({
+      consultant: c._id,
+      user: req.userId,
+    });
+    if (!hadSession)
+      return fail(
+        res,
+        403,
+        "Have a session with this consultant before leaving a review.",
+      );
+
+    const review = await ConsultantReview.findOneAndUpdate(
+      { consultant: c._id, reviewer: req.userId },
+      { $set: { rating, comment: txt(req.body?.comment, 1000) } },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    ).lean();
+    if (isId(req.body?.sessionId)) {
+      await ConsultantSession.updateOne(
+        { _id: req.body.sessionId, user: req.userId },
+        { rating },
+      );
+    }
+    const stats = await recalcRating(c._id);
+    res
+      .status(200)
+      .json({
+        success: true,
+        message: "Feedback saved.",
+        data: review,
+        ...stats,
+      });
+  } catch (error) {
+    if (error?.code === 11000) return fail(res, 409, "Please try again.");
+    serverError(res, "Add Consultant Review Error", error);
+  }
+};
+
+// ================= CALL REQUEST (ring) =================
+// POST /consultants/:id/call-request  body: { invite: "<roomId>.<secret>", packageId, bookingId }
+// Customer ne video room banaya — consultant ko "Join" dikhana hai.
+exports.createCallRequest = async (req, res) => {
+  try {
+    const c = await findActiveConsultant(req.params.id);
+    if (!c) return fail(res, 404, "Consultant not found.");
+    if (same(c.user, req.userId))
+      return fail(res, 400, "You cannot call yourself.");
+
+    const invite = String(req.body?.invite || "");
+    const match = /^([a-f0-9]{24})\.([a-f0-9]{64})$/.exec(invite);
+    if (!match) return fail(res, 400, "Invalid call invitation.");
+    const [, roomId, secret] = match;
+
+    // room isi user ka ho, khula ho, aur secret sahi ho
+    const room = await ConsultantCall.findOne({
+      _id: roomId,
+      host: String(req.userId),
+      endedAt: null,
+      expiresAt: { $gt: new Date() },
+    }).select("+inviteHash");
+    const hash = crypto.createHash("sha256").update(secret).digest("hex");
+    if (!room || room.inviteHash !== hash)
+      return fail(res, 403, "Call room not found.");
+
+    const pkg = CALL_PACKAGES.find((p) => p.id === req.body?.packageId);
+    // purani pending call cancel
+    await ConsultantCallRequest.updateMany(
+      { from: req.userId, consultant: c._id, status: "pending" },
+      { status: "cancelled" },
+    );
+    const request = await ConsultantCallRequest.create({
+      consultant: c._id,
+      consultantUser: c.user,
+      from: req.userId,
+      booking: isId(req.body?.bookingId) ? req.body.bookingId : null,
+      room: roomId,
+      invite,
+      minutes: room.minutes,
+      packageLabel: pkg?.label || "",
+      expiresAt: new Date(Date.now() + CALL_REQUEST_MINUTES * 60000),
+    });
+
+    notify({
+      senderId: req.userId,
+      receiverId: c.user,
+      type: "consultant_call",
+      message: `${(await nameOf(req)) || "Someone"} is calling you for a ${room.minutes} min video call. Open Consultants to join.`,
+    });
+
+    res
+      .status(201)
+      .json({
+        success: true,
+        data: { _id: request._id, status: request.status },
+      });
+  } catch (error) {
+    serverError(res, "Create Call Request Error", error);
+  }
+};
+
+// GET /consultants/me/calls — mere liye aayi pending calls (consultant side)
+exports.getIncomingCalls = async (req, res) => {
+  try {
+    const calls = await ConsultantCallRequest.find({
+      consultantUser: req.userId,
+      status: "pending",
+      expiresAt: { $gt: new Date() },
+    })
+      .select("+invite")
+      .populate("from", "fullName profilePicture")
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean();
+    res.set("Cache-Control", "no-store");
+    res.status(200).json({
+      success: true,
+      data: calls.map((c) => ({ ...c, from: userView(c.from) })),
+    });
+  } catch (error) {
+    serverError(res, "Incoming Calls Error", error);
+  }
+};
+
+// PATCH /consultants/call-requests/:reqId  body: { status: "accepted"|"declined"|"cancelled" }
+exports.updateCallRequest = async (req, res) => {
+  try {
+    const { reqId } = req.params;
+    if (!isId(reqId)) return fail(res, 400, "Invalid request id.");
+    const status = req.body?.status;
+    const doc = await ConsultantCallRequest.findById(reqId);
+    if (!doc) return fail(res, 404, "Call request not found.");
+
+    const isConsultant = same(doc.consultantUser, req.userId);
+    const isCaller = same(doc.from, req.userId);
+    const allowed =
+      (isConsultant && ["accepted", "declined"].includes(status)) ||
+      (isCaller && status === "cancelled");
+    if (!allowed) return fail(res, 403, "You cannot change this call.");
+    if (doc.status !== "pending")
+      return fail(res, 409, "This call is no longer available.");
+
+    doc.status = status;
+    await doc.save();
+    // decline / cancel par video room bhi band — caller ki screen par call khatam ho jati hai
+    if (status !== "accepted") {
+      await ConsultantCall.updateOne(
+        { _id: doc.room, endedAt: null },
+        { $set: { endedAt: new Date() } },
+      ).catch(() => {});
+    }
+    if (status === "declined") {
+      notify({
+        senderId: req.userId,
+        receiverId: doc.from,
+        type: "consultant_call",
+        message:
+          "The consultant could not take your call right now. Please try again later.",
+      });
+    }
+    res
+      .status(200)
+      .json({ success: true, data: { _id: doc._id, status: doc.status } });
+  } catch (error) {
+    serverError(res, "Update Call Request Error", error);
+  }
+};

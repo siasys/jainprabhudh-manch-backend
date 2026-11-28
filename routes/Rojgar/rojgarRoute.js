@@ -47,6 +47,8 @@ const {
   checkSlug,
   updateSlug,
 } = require("../../controller/Rojgar/profileController");
+// NEW: Consultant module
+const consultant = require("../../controller/Rojgar/consultantController");
 
 // Routes for job operations
 router.post("/create", upload.jobPostUpload, createJob);
@@ -120,6 +122,55 @@ router.post(
 // NEW: Employment profile se photo / cover hatao
 router.delete("/profile/:userId/photo", authMiddleware, removePhoto);
 router.delete("/profile/:userId/cover", authMiddleware, removeCover);
+
+// ===== NEW: Consultant (Employment) — keep ABOVE "/:id" =====
+// "/consultants/me..." wale routes "/consultants/:id..." se upar rakhne hai
+router.get("/consultants", consultant.listConsultants);
+router.get("/consultants/me", authMiddleware, consultant.getMyConsultant);
+router.put("/consultants/me", authMiddleware, consultant.saveMyConsultant);
+router.delete("/consultants/me", authMiddleware, consultant.deleteMyConsultant);
+router.get(
+  "/consultants/me/activity",
+  authMiddleware,
+  consultant.getMyActivity,
+);
+router.get(
+  "/consultants/me/calls",
+  authMiddleware,
+  consultant.getIncomingCalls,
+);
+router.patch(
+  "/consultants/bookings/:bookingId",
+  authMiddleware,
+  consultant.updateBooking,
+);
+router.patch(
+  "/consultants/call-requests/:reqId",
+  authMiddleware,
+  consultant.updateCallRequest,
+);
+router.post(
+  "/consultants/:id/favourite",
+  authMiddleware,
+  consultant.toggleFavourite,
+);
+router.post(
+  "/consultants/:id/bookings",
+  authMiddleware,
+  consultant.createBooking,
+);
+router.post(
+  "/consultants/:id/sessions",
+  authMiddleware,
+  consultant.recordSession,
+);
+router.get("/consultants/:id/reviews", consultant.getReviews);
+router.post("/consultants/:id/reviews", authMiddleware, consultant.addReview);
+router.post(
+  "/consultants/:id/call-request",
+  authMiddleware,
+  consultant.createCallRequest,
+);
 
 router.get("/:id", getJobById);
 router.put("/:id", updateJob);

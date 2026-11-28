@@ -192,6 +192,7 @@ app.use("/api/tirth", tirthIdPasswordRoutes);
 app.use("/api/jainvyapar", jainVyaparRoute);
 app.use("/api/biodata", biodataRoutes);
 app.use("/api/matrimonial-payment", matrimonyPaymentRoutes);
+app.use("/api/rojgar/consultant-call", require("./routes/Rojgar/consultantCallRoute"));
 app.use("/api/rojgar", rojgarRoutes);
 app.use("/api/reporting", reportingRoutes);
 app.use("/api/suggestion-complaint", suggestionComplaintRoutes);
