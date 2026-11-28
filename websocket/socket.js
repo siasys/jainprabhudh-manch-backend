@@ -5,6 +5,9 @@ const { Message } = require("../model/SocialMediaModels/messageModel");
 
 let io;
 const userSockets = new Map();
+// NEW: ek user ke kai connection ho sakte hai (chat + call listener + kai tabs / mobile).
+// Pehle ek connection band hote hi user "offline" ho jata tha aur message queue me chala jata tha.
+const userConnections = new Map(); // userId -> Set(socket.id)
 const userStatus = new Map();
 const messageQueue = new Map();
 
@@ -68,6 +71,11 @@ const initializeWebSocket = (server) => {
     // console.log('User connected:', socket.userId);
 
     userSockets.set(socket.userId, socket.id);
+    // NEW: is user ke saare connections yaad rakho
+    if (!userConnections.has(socket.userId)) {
+      userConnections.set(socket.userId, new Set());
+    }
+    userConnections.get(socket.userId).add(socket.id);
     socket.join(socket.userId.toString());
     updateUserStatus(socket.userId, "online");
 
@@ -228,6 +236,14 @@ const initializeWebSocket = (server) => {
     }
 
     socket.on("disconnect", () => {
+      // UPDATED: sirf tab offline jab is user ka koi connection na bache
+      const conns = userConnections.get(socket.userId);
+      if (conns) conns.delete(socket.id);
+      if (conns && conns.size > 0) {
+        userSockets.set(socket.userId, conns.values().next().value);
+        return;
+      }
+      userConnections.delete(socket.userId);
       userSockets.delete(socket.userId);
       updateUserStatus(socket.userId, "offline");
       //console.log('User disconnected:', socket.userId);
@@ -279,7 +295,8 @@ const updateUserStatus = async (userId, status) => {
 
   // ✅ Update in database
   try {
-    await User.findByIdAndUpdate(
+    // FIX: pehle "result" define nahi tha, isliye har baar error log hota tha
+    const result = await User.findByIdAndUpdate(
       userId,
       {
         status: statusObj.status,

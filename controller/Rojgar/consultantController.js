@@ -10,11 +10,22 @@ const {
   ConsultantReview,
   ConsultantFavourite,
   ConsultantCallRequest,
-} = require("../../model/Rojgar Modal/ConsultantCallModel");
+} = require("../../model/Rojgar Modal/ConsultantModels");
 const ConsultantCall = require("../../model/Rojgar Modal/ConsultantCallModel");
 const Notification = require("../../model/SocialMediaModels/notificationModel");
 const User = require("../../model/UserRegistrationModels/userModel");
 const { convertS3UrlToCDN } = require("../../utils/s3Utils");
+
+// NEW: real-time (socket) — har user apne userId wale room me hota hai (websocket/socket.js).
+// Naya socket nahi banta; socket band ho ya fail ho to API phir bhi chalti hai.
+const emitTo = (userId, event, data) => {
+  try {
+    const { getIo } = require("../../websocket/socket");
+    getIo().to(String(userId)).emit(event, data);
+  } catch (e) {
+    console.error("consultant socket emit error:", e.message);
+  }
+};
 
 // ---------- Frontend consultantData.js jaisa hi (dono jagah same rakhna) ----------
 const CALL_PACKAGES = [
@@ -70,6 +81,21 @@ const notify = async (data) => {
     await Notification.create(data);
   } catch (e) {
     console.error("consultant notification error:", e.message);
+  }
+};
+
+// Login user ka naam + photo (incoming call popup ke liye)
+const meOf = async (req) => {
+  try {
+    const u = await User.findById(req.userId)
+      .select("fullName profilePicture")
+      .lean();
+    return {
+      name: txt(u?.fullName || req.user?.fullName, 80),
+      picture: cdn(u?.profilePicture),
+    };
+  } catch {
+    return { name: txt(req.user?.fullName, 80), picture: "" };
   }
 };
 
@@ -370,6 +396,10 @@ exports.createBooking = async (req, res) => {
       message: `${userName || "Someone"} booked a ${pkg.minutes} min call with you on ${dateKey} at ${time}.`,
     });
 
+    emitTo(c.user, "consultant:booking-update", {
+      bookingId: String(booking._id),
+      status: "confirmed",
+    });
     res
       .status(201)
       .json({ success: true, message: "Booking confirmed.", data: booking });
@@ -405,6 +435,14 @@ exports.updateBooking = async (req, res) => {
     await bk.save();
 
     if (cancelling) {
+      emitTo(
+        isCustomer ? bk.consultantUser : bk.user,
+        "consultant:booking-update",
+        {
+          bookingId: String(bk._id),
+          status: "cancelled",
+        },
+      );
       notify({
         senderId: req.userId,
         receiverId: isCustomer ? bk.consultantUser : bk.user,
@@ -598,11 +636,25 @@ exports.createCallRequest = async (req, res) => {
       expiresAt: new Date(Date.now() + CALL_REQUEST_MINUTES * 60000),
     });
 
+    const me = await meOf(req);
+    // WhatsApp jaisi turant ghanti: consultant ke saare khule tabs/devices par
+    emitTo(c.user, "consultant:incoming-call", {
+      _id: String(request._id),
+      invite,
+      minutes: room.minutes,
+      packageLabel: request.packageLabel,
+      from: {
+        _id: String(req.userId),
+        fullName: me.name,
+        profilePicture: me.picture,
+      },
+      expiresAt: request.expiresAt,
+    });
     notify({
       senderId: req.userId,
       receiverId: c.user,
       type: "consultant_call",
-      message: `${(await nameOf(req)) || "Someone"} is calling you for a ${room.minutes} min video call. Open Consultants to join.`,
+      message: `${me.name || "Someone"} is calling you for a ${room.minutes} min video call. Open Consultants to join.`,
     });
 
     res
@@ -659,6 +711,16 @@ exports.updateCallRequest = async (req, res) => {
 
     doc.status = status;
     await doc.save();
+    // dusri taraf turant pata chale (caller ko accept/decline, consultant ko cancel)
+    const update = { _id: String(doc._id), status };
+    emitTo(
+      isConsultant ? doc.from : doc.consultantUser,
+      "consultant:call-update",
+      update,
+    );
+    // consultant ke dusre tabs/devices se bhi ghanti band
+    if (isConsultant)
+      emitTo(doc.consultantUser, "consultant:call-update", update);
     // decline / cancel par video room bhi band — caller ki screen par call khatam ho jati hai
     if (status !== "accepted") {
       await ConsultantCall.updateOne(
