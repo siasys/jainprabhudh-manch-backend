@@ -10,7 +10,7 @@ const {
   ConsultantReview,
   ConsultantFavourite,
   ConsultantCallRequest,
-} = require("../../model/Rojgar Modal/ConsultantModels");
+} = require("../../model/Rojgar Modal/ConsultantModel");
 const ConsultantCall = require("../../model/Rojgar Modal/ConsultantCallModel");
 const Notification = require("../../model/SocialMediaModels/notificationModel");
 const User = require("../../model/UserRegistrationModels/userModel");
