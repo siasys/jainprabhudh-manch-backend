@@ -1,5 +1,4 @@
-
-const express = require('express');
+const express = require("express");
 const {
   registerUser,
   getAllUsers,
@@ -39,24 +38,28 @@ const {
   getWeeklyScreenTime,
   getScreenTimeSummary,
 } = require("../../controller/UserRegistrationControllers/userController");
-const { authMiddleware, checkAccess, authenticate } = require('../../middlewares/authMiddlewares');
-const upload = require('../../middlewares/upload');
-const { check, param, body } = require('express-validator');
-const rateLimit = require('express-rate-limit');
-const { switchToUserToken } = require('../../controller/SanghControllers/hierarchicalSanghController');
-
+const {
+  authMiddleware,
+  checkAccess,
+  authenticate,
+} = require("../../middlewares/authMiddlewares");
+const upload = require("../../middlewares/upload");
+const { check, param, body } = require("express-validator");
+const rateLimit = require("express-rate-limit");
+const {
+  switchToUserToken,
+} = require("../../controller/SanghControllers/hierarchicalSanghController");
 
 const router = express.Router();
 
-
 // Rate limiters
 const loginLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 5, // 5 login attempts per 15 minutes
-    message: {
-        success: false,
-        message: 'Too many login attempts. Please try again later.'
-    }
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 5, // 5 login attempts per 15 minutes
+  message: {
+    success: false,
+    message: "Too many login attempts. Please try again later.",
+  },
 });
 
 // const registerLimiter = rateLimit({
@@ -69,75 +72,85 @@ const loginLimiter = rateLimit({
 // });
 
 // Auth routes
-router.post('/register',
-    [
-        body('firstName').trim().isLength({ min: 2, max: 30 }).withMessage('First name must be between 2 and 30 characters'),
-        body('lastName').trim().isLength({ min: 2, max: 30 }).withMessage('Last name must be between 2 and 30 characters'),
-        body('password').isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
-        body('gender').isIn(['Male', 'Female', 'Other']).withMessage('Gender must be Male, Female, or Other'),
-    ],
-    registerUser
+router.post(
+  "/register",
+  [
+    body("firstName")
+      .trim()
+      .isLength({ min: 2, max: 30 })
+      .withMessage("First name must be between 2 and 30 characters"),
+    body("lastName")
+      .trim()
+      .isLength({ min: 2, max: 30 })
+      .withMessage("Last name must be between 2 and 30 characters"),
+    body("password")
+      .isLength({ min: 8 })
+      .withMessage("Password must be at least 8 characters"),
+    body("gender")
+      .isIn(["Male", "Female", "Other"])
+      .withMessage("Gender must be Male, Female, or Other"),
+  ],
+  registerUser,
 );
-router.post('/register-user', registerFinalUser);
-router.post('/send-otp', sendOtp);
-router.post('/resend-otp', resendOtp);
-router.post('/verify-email-mobile-otp', verifyOtpMobileEmail);
-router.post('/verification-email',sendVerificationCode)
-router.post('/verify-email', verifyEmail);
-router.post('/verify-emails', verifyEmails);
-router.post('/resend-code', resendVerificationCode);
+router.post("/register-user", registerFinalUser);
+router.post("/send-otp", sendOtp);
+router.post("/resend-otp", resendOtp);
+router.post("/verify-email-mobile-otp", verifyOtpMobileEmail);
+router.post("/verification-email", sendVerificationCode);
+router.post("/verify-email", verifyEmail);
+router.post("/verify-emails", verifyEmails);
+router.post("/resend-code", resendVerificationCode);
 router.post("/register-verify", verifyRegisterOtp);
 router.post("/verify-otp", verifyOtp);
 //router.get('/cities', getAllCities);
-router.get('/location', getCitiesByState);
-router.get('/location/multiple', getCitiesByMultipleStates);
+router.get("/location", getCitiesByState);
+router.get("/location/multiple", getCitiesByMultipleStates);
 
 // Password reset
-router.post('/password-reset', requestPasswordResetMobile);
-router.post('/verify-reset-password', verifyResetPassword);
-router.post('/request-password-reset', requestPasswordReset);
-router.post('/reset-password', resetPassword);
-router.post('/login',loginUser);
+router.post("/password-reset", requestPasswordResetMobile);
+router.post("/verify-reset-password", verifyResetPassword);
+router.post("/request-password-reset", requestPasswordReset);
+router.post("/reset-password", resetPassword);
+router.post("/login", loginUser);
 
 // backend route
 
 router.use(authMiddleware);
-router.post('/logout', logoutUser);
-router.post('/switch-to-user', authMiddleware, switchToUserToken);
+router.post("/logout", logoutUser);
+router.post("/switch-to-user", switchToUserToken); // authMiddleware upar router.use me already hai
 // router.use(checkAccess);
-router.post('/send-change-number-otp', sendChangePhoneOtp);
-router.post('/verify-change-number', verifyChangePhone);
-router.post('/send-change-email-otp', sendChangeEmailOtp);
-router.post('/verify-change-email', verifyChangeEmail);
+router.post("/send-change-number-otp", sendChangePhoneOtp);
+router.post("/verify-change-number", verifyChangePhone);
+router.post("/send-change-email-otp", sendChangeEmailOtp);
+router.post("/verify-change-email", verifyChangeEmail);
 // Search users endpoint for suggestion/complaint recipient selection
-router.get('/search', searchUsers);
-router.get('/', getAllUsers);
+router.get("/search", searchUsers);
+router.get("/", getAllUsers);
 router.get("/:id/activity/:type", getUserActivityByType);
 router.post("/screentime/track", trackScreenTime);
 router.get("/:id/screentime/weekly", getWeeklyScreenTime);
 router.get("/:id/screentime/summary", getScreenTimeSummary);
-router.get('/by-jain-aadhar/:number', getUserByJainAadharNumber);
+router.get("/by-jain-aadhar/:number", getUserByJainAadharNumber);
 
-router.post('/change-password', changePassword);
+router.post("/change-password", changePassword);
 router.post(
   "/upload-profile-picture",
-  authMiddleware,
   upload.single("profilePicture"),
   upload.compressFiles,
   upload.uploadToS3,
   uploadProfilePicture,
 );
-router.post('/skip-profile-picture', authMiddleware, skipProfilePicture);
-router.put('/update-privacy/:id', updatePrivacy);
-router.put('/:id', 
-  authMiddleware,
+router.post("/skip-profile-picture", skipProfilePicture);
+router.put("/update-privacy/:id", updatePrivacy);
+router.put(
+  "/:id",
   upload.fields([
-    { name: 'profilePicture', maxCount: 1 },
-    { name: 'coverPicture', maxCount: 1 }
+    { name: "profilePicture", maxCount: 1 },
+    { name: "coverPicture", maxCount: 1 },
   ]),
   upload.compressFiles,
   upload.uploadToS3,
-  updateUserById
+  updateUserById,
 );
-router.get('/:id', getUserById);
+router.get("/:id", getUserById);
 module.exports = router;

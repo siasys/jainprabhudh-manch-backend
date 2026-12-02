@@ -66,7 +66,9 @@ async function sendPushToUsers(userIds, { title, body, data = {} } = {}) {
     ];
     if (ids.length === 0) return;
 
-    const users = await User.find({ _id: { $in: ids } }).select("fcmTokens");
+    const users = await User.find({ _id: { $in: ids } })
+      .select("fcmTokens")
+      .lean(); // ⚡ PERF: lean, sirf read hai
     let tokens = [];
     users.forEach((u) => {
       if (Array.isArray(u.fcmTokens)) tokens.push(...u.fcmTokens);

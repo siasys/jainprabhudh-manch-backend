@@ -497,6 +497,17 @@ userSchema.index({ createdAt: -1 });
 userSchema.index({ role: 1, createdAt: -1 });
 userSchema.index({ jainAadharStatus: 1, createdAt: -1 });
 
+// ✅ PERF (added): login / send-otp / register / password-reset sab
+// phoneNumber ya email se dhoondhte hai -- index na hone se poori collection scan hoti thi.
+// Non-unique hai, isliye koi data/duplicate rule nahi badalta.
+userSchema.index({ phoneNumber: 1 }, { name: "perf_phoneNumber" });
+userSchema.index({ email: 1 }, { name: "perf_email" });
+// GET /api/user search-mode filter (accountType + jainAadharStatus) + createdAt sort
+userSchema.index(
+  { accountType: 1, jainAadharStatus: 1, createdAt: -1 },
+  { name: "perf_type_aadhar_created" },
+);
+
 userSchema.methods.incrementLoginAttempts = async function () {
   this.loginAttempts += 1;
   if (this.loginAttempts >= 5) {

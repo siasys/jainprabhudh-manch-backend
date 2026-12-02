@@ -2281,8 +2281,28 @@ const getAllVideoPosts = async (req, res) => {
     const cursor = req.query.cursor;
     const userId = req.query.userId;
 
-    // 1️⃣ Find user
-    const user = await User.findById(userId).lean();
+    // ⚡ PERF: getAllPosts wala hi pattern -- query yahin fire, native promise return.
+    const guard = (q) => {
+      const p =
+        q && typeof q.exec === "function" ? q.exec() : Promise.resolve(q);
+      p.catch(() => {});
+      return p;
+    };
+
+    // ⚡ PERF BATCH 1: user + blocked + reported PARALLEL (pehle 3 serial round trips)
+    const [user, blockRels, reportDocs] = await Promise.all([
+      // 1️⃣ Find user
+      User.findById(userId).lean(),
+      // 2️⃣ Blocked users
+      Block.find({
+        $or: [{ blocker: userId }, { blocked: userId }],
+      }).lean(),
+      // 3️⃣ Reported posts
+      Report.find({ reportedBy: userId, postId: { $ne: null } })
+        .select("postId")
+        .lean(),
+    ]);
+
     if (!user)
       return successResponse(
         res,
@@ -2290,23 +2310,52 @@ const getAllVideoPosts = async (req, res) => {
         "User not found",
       );
 
-    // 2️⃣ Blocked users
-    const blockedUsers = (
-      await Block.find({
-        $or: [{ blocker: userId }, { blocked: userId }],
-      }).lean()
-    ).map((rel) =>
+    const blockedUsers = blockRels.map((rel) =>
       rel.blocker.toString() === userId
         ? rel.blocked.toString()
         : rel.blocker.toString(),
     );
 
-    // 3️⃣ Reported posts
-    const reportedPostIds = (
-      await Report.find({ reportedBy: userId, postId: { $ne: null } })
-        .select("postId")
-        .lean()
-    ).map((r) => r.postId.toString());
+    const reportedPostIds = reportDocs.map((r) => r.postId.toString());
+
+    // ⚡ PERF BATCH 2: ye 3 queries video query pe depend nahi karti -- yahin start,
+    // apni original jagah pe sirf await hoti hain. Queries bilkul same (koi limit add nahi).
+    const activeBoostsPromise = guard(
+      BoostPlan.find({
+        status: "active",
+        paymentStatus: "verified",
+        startDate: { $lte: new Date() },
+        endDate: { $gte: new Date() },
+      })
+        .populate({
+          path: "post",
+          // ✅ NEW: multiple nested populates — existing user + new collaborators/taggedUsers
+          populate: [
+            {
+              path: "user",
+              select:
+                "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus",
+            },
+            {
+              path: "collaborators.user",
+              select:
+                "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+            },
+            {
+              path: "taggedUsers",
+              select:
+                "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+            },
+          ],
+        })
+        .lean(),
+    );
+    const userInterestPromise = guard(
+      UserInterest.findOne({ user: userId }).lean(),
+    );
+    const likedVideoPostsPromise = guard(
+      Post.find({ likes: userId, "media.type": "video" }, { user: 1 }).lean(),
+    );
 
     // 4️⃣ NORMAL VIDEO POSTS
     const normalQuery = {
@@ -2349,34 +2398,8 @@ const getAllVideoPosts = async (req, res) => {
     );
 
     // 5️⃣ ACTIVE BOOSTED POSTS
-    const activeBoosts = await BoostPlan.find({
-      status: "active",
-      paymentStatus: "verified",
-      startDate: { $lte: new Date() },
-      endDate: { $gte: new Date() },
-    })
-      .populate({
-        path: "post",
-        // ✅ NEW: multiple nested populates — existing user + new collaborators/taggedUsers
-        populate: [
-          {
-            path: "user",
-            select:
-              "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus",
-          },
-          {
-            path: "collaborators.user",
-            select:
-              "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
-          },
-          {
-            path: "taggedUsers",
-            select:
-              "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
-          },
-        ],
-      })
-      .lean();
+    // ⚡ PERF: query upar start ho chuki hai, yahan sirf result
+    const activeBoosts = await activeBoostsPromise;
 
     const userState = user.location?.state;
     const userDistrict = user.location?.district;
@@ -2436,17 +2459,15 @@ const getAllVideoPosts = async (req, res) => {
       boostIndex++;
     }
 
-    const userInterest = await UserInterest.findOne({ user: userId }).lean();
+    // ⚡ PERF: upar start ho chuki hai, yahan sirf await
+    const userInterest = await userInterestPromise;
     const userHashtags = userInterest?.hashtags || [];
 
     // Like affinity — user ne jinke posts like kiye hain
     const likedCreatorIds = new Set();
     try {
-      const userLikedPosts = await Post.find(
-        { likes: userId, "media.type": "video" },
-        { user: 1 },
-      ).lean();
-      userLikedPosts.forEach((p) => {
+      const userLikedPosts = await likedVideoPostsPromise;
+      (userLikedPosts || []).forEach((p) => {
         if (p.user) likedCreatorIds.add(p.user.toString());
       });
     } catch (_) {}
@@ -2731,12 +2752,18 @@ const toggleLike = [
       return res.status(400).json({ message: "User ID is required" });
     }
 
-    const user = await User.findById(userId);
-    if (!user) {
+    // ⚡ PERF: pehle poora bhaari user doc (activity arrays samet) load hota tha
+    // aur post ke owner ka bhi poora doc populate hota tha. Ab:
+    //  - user sirf exists check (activity ka update niche atomic $push/$pull se)
+    //  - post owner ka sirf _id (code me sirf post.user._id use hota hai)
+    //  - dono queries parallel. Response / 404 messages bilkul same.
+    const [userExists, post] = await Promise.all([
+      User.exists({ _id: userId }),
+      Post.findById(postId).populate("user", "_id"),
+    ]);
+    if (!userExists) {
       return res.status(404).json({ message: "User not found" });
     }
-
-    const post = await Post.findById(postId).populate("user");
     if (!post) {
       return res.status(404).json({ message: "Post not found" });
     }
@@ -2747,81 +2774,100 @@ const toggleLike = [
       // ---- Unlike ----
       post.likes = post.likes.filter((id) => id.toString() !== userId);
 
-      user.activity.likes = user.activity.likes.filter(
-        (like) => like.postId.toString() !== postId,
-      );
-      await user.save();
+      // ⚡ PERF: teeno kaam ek dusre pe depend nahi karte -> parallel
+      await Promise.all([
+        // pehle: user.activity.likes.filter(...) + user.save() -- ab wahi kaam atomic $pull se
+        User.updateOne(
+          { _id: userId },
+          { $pull: { "activity.likes": { postId: postId } } },
+        ),
 
-      // ✅ UserInterest score DECREASE on unlike
-      if (post.hashtags && post.hashtags.length) {
-        let interestDoc = await UserInterest.findOne({ user: userId });
-        if (interestDoc) {
-          post.hashtags.forEach((tag) => {
-            const lowerTag = tag.toLowerCase();
-            const existingTag = interestDoc.hashtags.find(
-              (h) => h.name === lowerTag,
-            );
-            if (existingTag) {
-              // ✅ Score minus karo, 0 se neeche nahi jayega
-              existingTag.score = Math.max(0, existingTag.score - 1);
+        // ✅ UserInterest score DECREASE on unlike (logic same)
+        (async () => {
+          if (post.hashtags && post.hashtags.length) {
+            let interestDoc = await UserInterest.findOne({ user: userId });
+            if (interestDoc) {
+              post.hashtags.forEach((tag) => {
+                const lowerTag = tag.toLowerCase();
+                const existingTag = interestDoc.hashtags.find(
+                  (h) => h.name === lowerTag,
+                );
+                if (existingTag) {
+                  // ✅ Score minus karo, 0 se neeche nahi jayega
+                  existingTag.score = Math.max(0, existingTag.score - 1);
+                }
+                // Unlike pe naya tag add nahi karte
+              });
+              await interestDoc.save();
             }
-            // Unlike pe naya tag add nahi karte
-          });
-          await interestDoc.save();
-        }
-      }
+          }
+        })(),
 
-      await Notification.findOneAndDelete({
-        senderId: userId,
-        receiverId: post.user._id,
-        type: "like",
-        postId: postId,
-      });
+        Notification.findOneAndDelete({
+          senderId: userId,
+          receiverId: post.user._id,
+          type: "like",
+          postId: postId,
+        }),
+      ]);
     } else {
       // ---- Like ----
       post.likes.push(userId);
 
-      if (
-        !user.activity.likes.some((like) => like.postId.toString() === postId)
-      ) {
-        user.activity.likes.push({ postId });
-        await user.save();
-      }
-      // UserInterest score increase
-      if (post.hashtags && post.hashtags.length) {
-        let interestDoc = await UserInterest.findOne({ user: userId });
-        if (!interestDoc) {
-          interestDoc = new UserInterest({ user: userId, hashtags: [] });
-        }
-        post.hashtags.forEach((tag) => {
-          const existingTag = interestDoc.hashtags.find((h) => h.name === tag);
-          if (existingTag) {
-            existingTag.score += 1;
-          } else {
-            interestDoc.hashtags.push({ name: tag, score: 1 });
+      // ⚡ PERF: teeno kaam parallel
+      await Promise.all([
+        // pehle: agar activity.likes me ye post nahi hai to push + user.save()
+        // ab wahi condition filter me ($ne) aur atomic $push
+        User.updateOne(
+          { _id: userId, "activity.likes.postId": { $ne: postId } },
+          { $push: { "activity.likes": { postId, createdAt: new Date() } } },
+        ),
+
+        // UserInterest score increase (logic same)
+        (async () => {
+          if (post.hashtags && post.hashtags.length) {
+            let interestDoc = await UserInterest.findOne({ user: userId });
+            if (!interestDoc) {
+              interestDoc = new UserInterest({ user: userId, hashtags: [] });
+            }
+            post.hashtags.forEach((tag) => {
+              const existingTag = interestDoc.hashtags.find(
+                (h) => h.name === tag,
+              );
+              if (existingTag) {
+                existingTag.score += 1;
+              } else {
+                interestDoc.hashtags.push({ name: tag, score: 1 });
+              }
+            });
+            await interestDoc.save();
           }
-        });
-        await interestDoc.save();
-      }
+        })(),
 
-      // Notification create
-      const notification = new Notification({
-        senderId: userId,
-        receiverId: post.user._id,
-        type: "like",
-        message: "liked your post.",
-        postId: postId,
-      });
-      await notification.save();
+        // Notification create + socket (logic same)
+        (async () => {
+          const notification = new Notification({
+            senderId: userId,
+            receiverId: post.user._id,
+            type: "like",
+            message: "liked your post.",
+            postId: postId,
+          });
+          await notification.save();
 
-      // Socket notification send
-      const io = getIo();
-      io.to(post.user._id.toString()).emit("newNotification", notification);
+          // Socket notification send
+          const io = getIo();
+          io.to(post.user._id.toString()).emit("newNotification", notification);
+        })(),
+      ]);
     }
 
     await post.save();
-    await invalidateCache(`post:${postId}`);
-    await invalidateCache(`postLikes:${postId}`);
+    // ⚡ PERF: dono cache keys parallel clear
+    await Promise.all([
+      invalidateCache(`post:${postId}`),
+      invalidateCache(`postLikes:${postId}`),
+    ]);
 
     res.status(200).json({
       message: isLiked ? "Like removed" : "Post liked",

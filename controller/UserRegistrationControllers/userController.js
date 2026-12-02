@@ -1697,6 +1697,10 @@ const getAllUsers = asyncHandler(async (req, res) => {
   const currentUserId = req.user._id.toString();
   let query = {};
 
+  // ✅ PERF (opt-in): ?slim=1 aaye tabhi list me bhaari arrays aur secret
+  // fields nahi jaate. Param na ho to response bilkul purane jaisa hi hai.
+  const isSlim = req.query.slim === "1" || req.query.slim === "true";
+
   if (search) {
     const searchRegex = new RegExp(search, "i");
     query.$or = [
@@ -1773,32 +1777,48 @@ const getAllUsers = asyncHandler(async (req, res) => {
     // ✅ find() ki jagah aggregate() — taki status-priority sort kar sake
     User.aggregate([
       { $match: aggregateQuery },
-      ...(!isSearchMode ? [{
-        $addFields: {
-          _statusOrder: {
-            $switch: {
-              branches: [
-                {
-                  case: {
-                    $or: [
-                      { $eq: ["$jainAadharStatus", "none"] },
-                      { $eq: ["$jainAadharStatus", null] },
-                      { $eq: ["$jainAadharStatus", ""] },
-                      { $not: ["$jainAadharStatus"] },
+      ...(!isSearchMode
+        ? [
+            {
+              $addFields: {
+                _statusOrder: {
+                  $switch: {
+                    branches: [
+                      {
+                        case: {
+                          $or: [
+                            { $eq: ["$jainAadharStatus", "none"] },
+                            { $eq: ["$jainAadharStatus", null] },
+                            { $eq: ["$jainAadharStatus", ""] },
+                            { $not: ["$jainAadharStatus"] },
+                          ],
+                        },
+                        then: 0, // none → sabse pehle
+                      },
+                      {
+                        case: { $eq: ["$jainAadharStatus", "pending"] },
+                        then: 1,
+                      },
+                      {
+                        case: { $eq: ["$jainAadharStatus", "verified"] },
+                        then: 2,
+                      },
+                      {
+                        case: { $eq: ["$jainAadharStatus", "approved"] },
+                        then: 2,
+                      },
+                      {
+                        case: { $eq: ["$jainAadharStatus", "rejected"] },
+                        then: 3,
+                      },
                     ],
+                    default: 99,
                   },
-                  then: 0, // none → sabse pehle
                 },
-                { case: { $eq: ["$jainAadharStatus", "pending"] }, then: 1 },
-                { case: { $eq: ["$jainAadharStatus", "verified"] }, then: 2 },
-                { case: { $eq: ["$jainAadharStatus", "approved"] }, then: 2 },
-                { case: { $eq: ["$jainAadharStatus", "rejected"] }, then: 3 },
-              ],
-              default: 99,
+              },
             },
-          },
-        },
-      }] : []),
+          ]
+        : []),
       // ✅ NEW: search mode -> sirf createdAt (naye pehle).
       // Admin mode -> bilkul purana: pehle status, phir latest.
       {
@@ -1808,7 +1828,34 @@ const getAllUsers = asyncHandler(async (req, res) => {
       },
       { $skip: skip },
       { $limit: parsedLimit },
-      { $project: { password: 0, __v: 0, _statusOrder: 0 } }, // helper field hide
+      {
+        $project: isSlim
+          ? {
+              password: 0,
+              __v: 0,
+              _statusOrder: 0,
+              token: 0,
+              verificationCode: 0,
+              resetPasswordCode: 0,
+              tempPhoneChange: 0,
+              tempEmailChange: 0,
+              fcmTokens: 0,
+              loginAttempts: 0,
+              lockUntil: 0,
+              addresses: 0,
+              activity: 0,
+              likedPosts: 0,
+              posts: 0,
+              story: 0,
+              mutedStoryUsers: 0,
+              hiddenStoriesFrom: 0,
+              blockedUsers: 0,
+              boosts: 0,
+              activeBoosts: 0,
+              activityJudge: 0,
+            }
+          : { password: 0, __v: 0, _statusOrder: 0 }, // helper field hide (purana)
+      },
     ]),
     User.countDocuments(query),
     User.countDocuments({
@@ -1816,12 +1863,14 @@ const getAllUsers = asyncHandler(async (req, res) => {
       accountType: { $nin: ["business", "sadhu", "tirth"] },
       $and: [
         ...(query.$and || []),
-        { $or: [
-          { jainAadharStatus: "none" },
-          { jainAadharStatus: { $exists: false } },
-          { jainAadharStatus: null },
-          { jainAadharStatus: "" },
-        ] },
+        {
+          $or: [
+            { jainAadharStatus: "none" },
+            { jainAadharStatus: { $exists: false } },
+            { jainAadharStatus: null },
+            { jainAadharStatus: "" },
+          ],
+        },
       ],
     }),
   ]);
