@@ -49,6 +49,8 @@ const {
 } = require("../../controller/Rojgar/profileController");
 // NEW: Consultant module
 const consultant = require("../../controller/Rojgar/consultantController");
+// NEW: Report (job / freelancer / seeker / consultant)
+const report = require("../../controller/Rojgar/reportController");
 
 // Routes for job operations
 router.post("/create", upload.jobPostUpload, createJob);
@@ -171,6 +173,12 @@ router.post(
   authMiddleware,
   consultant.createCallRequest,
 );
+
+// ===== NEW: Report — keep ABOVE "/:id" =====
+router.post("/report", authMiddleware, report.reportEntity);
+router.get("/reports", authMiddleware, report.listReports); // admin
+router.patch("/reports/:reportId", authMiddleware, report.updateReportStatus); // admin
+router.post("/:id/report", authMiddleware, report.reportJob);
 
 router.get("/:id", getJobById);
 router.put("/:id", updateJob);
