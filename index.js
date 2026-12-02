@@ -1,6 +1,58 @@
 const dotenv = require("dotenv");
 dotenv.config();
 
+// ================= PERF DEBUG (added) =================
+// Slow Mongo query logger. Models compile hone se PEHLE register hona zaroori hai, isliye top pe.
+const mongoosePerf = require("mongoose");
+const __bootStart = Date.now();
+const SLOW_QUERY_MS = 300;
+const SLOW_API_MS = 1000;
+mongoosePerf.plugin((schema) => {
+  const ops = [
+    "find",
+    "findOne",
+    "countDocuments",
+    "findOneAndUpdate",
+    "findOneAndDelete",
+    "updateOne",
+    "updateMany",
+    "deleteOne",
+    "deleteMany",
+  ];
+  schema.pre(ops, function () {
+    this.__perfStart = Date.now();
+  });
+  schema.post(ops, function () {
+    const ms = Date.now() - (this.__perfStart || Date.now());
+    if (ms > SLOW_QUERY_MS) {
+      let filter = "";
+      try {
+        filter = JSON.stringify(this.getFilter()).slice(0, 300);
+      } catch (e) {}
+      console.warn(
+        `\u{1F422} SLOW QUERY ${ms}ms ${this.model && this.model.modelName}.${this.op} ${filter}`,
+      );
+    }
+  });
+  schema.pre("aggregate", function () {
+    this.__perfStart = Date.now();
+  });
+  schema.post("aggregate", function () {
+    const ms = Date.now() - (this.__perfStart || Date.now());
+    if (ms > SLOW_QUERY_MS) {
+      console.warn(
+        `\u{1F422} SLOW AGGREGATE ${ms}ms ${this._model && this._model.modelName}`,
+      );
+    }
+  });
+});
+mongoosePerf.connection.once("open", () => {
+  console.log(
+    `\u{1F7E2} [PERF] MongoDB connected ${Date.now() - __bootStart}ms after boot`,
+  );
+});
+// ======================================================
+
 // require('newrelic');
 const logger = require("./config/logger");
 // 🔔 Firebase Admin initialize (push notifications)
@@ -142,6 +194,30 @@ app.use((req, res, next) => {
 
   next();
 });
+// ================= PERF DEBUG (added) =================
+// Har API ka time Render logs me (console). 1s se zyada = SLOW API.
+app.use((req, res, next) => {
+  const t0 = process.hrtime.bigint();
+  res.on("finish", () => {
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    const tag = ms > SLOW_API_MS ? "\u{1F422} SLOW API" : "[API]";
+    console.log(
+      `${tag} ${req.method} ${req.originalUrl} ${res.statusCode} ${ms.toFixed(0)}ms`,
+    );
+  });
+  next();
+});
+// Event loop block check (cron jobs / heavy sync code server ko atka rahe ho to dikhega)
+const { monitorEventLoopDelay } = require("perf_hooks");
+const __loopMon = monitorEventLoopDelay({ resolution: 20 });
+__loopMon.enable();
+setInterval(() => {
+  const p99 = __loopMon.percentile(99) / 1e6;
+  if (p99 > 200)
+    console.warn(`\u{1F422} [PERF] Event loop lag p99 ${p99.toFixed(0)}ms`);
+  __loopMon.reset();
+}, 60 * 1000).unref();
+// ======================================================
 // Serve app-version.json as static file
 app.use(
   "/app-version",
@@ -192,7 +268,10 @@ app.use("/api/tirth", tirthIdPasswordRoutes);
 app.use("/api/jainvyapar", jainVyaparRoute);
 app.use("/api/biodata", biodataRoutes);
 app.use("/api/matrimonial-payment", matrimonyPaymentRoutes);
-app.use("/api/rojgar/consultant-call", require("./routes/Rojgar/consultantCallRoute"));
+app.use(
+  "/api/rojgar/consultant-call",
+  require("./routes/Rojgar/consultantCallRoute"),
+);
 app.use("/api/rojgar", rojgarRoutes);
 app.use("/api/reporting", reportingRoutes);
 app.use("/api/suggestion-complaint", suggestionComplaintRoutes);
