@@ -52,6 +52,9 @@ const notificationSchema = new mongoose.Schema(
         "order_status",
         // NEW: sadhu ne naya niyam post kiya
         "sadhu_niyam",
+        // NEW: Employment consultant — booking aur incoming video call
+        "consultant_booking",
+        "consultant_call",
       ],
       required: true,
     },
@@ -185,14 +188,32 @@ notificationSchema.post("save", async function (doc) {
       freelancer_review: "reviewed your service",
       // NEW
       sadhu_niyam: "posted a new niyam",
+      // NEW: consultant
+      consultant_booking: "booked a consultation with you",
+      consultant_call: "is calling you",
     };
     const body =
       doc.message ||
       `${senderName} ${typeText[doc.type] || "sent you a notification"}`;
+    // NEW: website par notification click karne par kaunsa page khule
+    const webLinks = {
+      consultant_call: "/employment?view=consultants",
+      consultant_booking: "/employment?view=consultants&tab=sessions",
+    };
+    const webLink = webLinks[doc.type] || "/notifications";
+    const isCall = doc.type === "consultant_call";
     await sendPushToUsers([doc.receiverId], {
       title: senderName,
       body,
+      // NEW: browser ke liye — call notification tab tak dikhe jab tak user na hataye
+      web: {
+        link: webLink,
+        requireInteraction: isCall,
+        tag: isCall ? `consultant-call-${doc._id}` : "",
+        vibrate: isCall ? [400, 200, 400, 200, 400] : undefined,
+      },
       data: {
+        link: webLink, // NEW: website ka service worker isi se page kholta hai
         type: "notification",
         notifType: doc.type || "",
         notifId: doc._id ? doc._id.toString() : "",

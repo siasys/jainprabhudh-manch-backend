@@ -42,7 +42,23 @@ try {
   console.error("⚠️ Firebase Admin init failed:", e);
 }
 
-async function sendPushToUsers(userIds, { title, body, data = {} } = {}) {
+// NEW: website (browser) push ke liye. Click par ye page khulta hai.
+// Render env me WEB_APP_URL=https://jaintva.com rakho (na ho to yahi default).
+const WEB_APP_URL = String(
+  process.env.WEB_APP_URL || "https://jaintva.com",
+).replace(/\/+$/, "");
+const webUrl = (link) =>
+  !link
+    ? ""
+    : /^https?:\/\//i.test(link)
+      ? link
+      : `${WEB_APP_URL}${link.startsWith("/") ? "" : "/"}${link}`;
+
+// UPDATED: web = { link, requireInteraction, tag } (optional) — sirf browser par asar, app wala push waisa hi
+async function sendPushToUsers(
+  userIds,
+  { title, body, data = {}, web = {} } = {},
+) {
   try {
     console.log(
       "🔔 [push] called. initialized=",
@@ -101,6 +117,19 @@ async function sendPushToUsers(userIds, { title, body, data = {} } = {}) {
         notification: { sound: "default", channelId: "default-channel-id" },
       },
       apns: { payload: { aps: { sound: "default" } } },
+    };
+
+    // NEW: website (Chrome / Edge / Firefox) ke liye
+    const link = webUrl(web.link);
+    message.webpush = {
+      notification: {
+        icon: `${WEB_APP_URL}/favicon.ico`,
+        ...(web.requireInteraction ? { requireInteraction: true } : {}),
+        ...(web.tag ? { tag: String(web.tag), renotify: true } : {}),
+        ...(web.vibrate ? { vibrate: web.vibrate } : {}),
+      },
+      // FCM link sirf https par chalta hai (localhost par service worker khud page kholta hai)
+      ...(link.startsWith("https://") ? { fcmOptions: { link } } : {}),
     };
 
     const response = await getMessaging().sendEachForMulticast(message);

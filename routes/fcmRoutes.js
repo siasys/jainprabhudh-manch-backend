@@ -14,6 +14,12 @@ router.post("/save-token", async (req, res) => {
         .status(400)
         .json({ success: false, message: "userId and token are required" });
     }
+    // NEW: ek device/browser ka token sirf ek user ke paas rahe —
+    // logout karke dusra user login kare to pehle wale ko us device par notification na jaye
+    await User.updateMany(
+      { _id: { $ne: userId }, fcmTokens: token },
+      { $pull: { fcmTokens: token } },
+    );
     // $addToSet -> duplicate token dobara save nahi hoga
     await User.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } });
     return res.status(200).json({ success: true, message: "Token saved" });
