@@ -84,11 +84,43 @@ const list = (v, maxItems, maxLen) => {
 };
 const priceFor = (base, multiplier) =>
   Math.round((base * (Number(multiplier) || 1)) / 10) * 10;
-// NEW: consultant ne apna rate (₹/min) diya ho to wahi, warna purana multiplier wala price
+// NEW: har call time ka consultant ka apna price (packagePrices)
+const MAX_PACKAGE_PRICE = 100000;
+const packagePriceOf = (c, pkgId) => {
+  const row = (c?.packagePrices || []).find((p) => p.packageId === pkgId);
+  return row ? Number(row.price) || 0 : 0;
+};
+const hasPackagePrices = (c) =>
+  Array.isArray(c?.packagePrices) && c.packagePrices.length > 0;
+// packagePrices bhare ho to sirf wahi call time milte hai
+const offers = (c, pkg) =>
+  !!pkg && (!hasPackagePrices(c) || packagePriceOf(c, pkg.id) > 0);
+// Price: 1) package ka apna price  2) ₹/min rate  3) purana multiplier
 const callPriceOf = (c, pkg) =>
-  Number(c?.callPrice) > 0
+  packagePriceOf(c, pkg.id) ||
+  (Number(c?.callPrice) > 0
     ? Math.round(Number(c.callPrice) * pkg.minutes)
-    : priceFor(pkg.price, c?.rateMultiplier);
+    : priceFor(pkg.price, c?.rateMultiplier));
+// body.packagePrices: { quick: 50 } ya [{ packageId, price }] -> saaf list (undefined = nahi bheja)
+const cleanPackagePrices = (raw) => {
+  if (raw === undefined || raw === null) return undefined;
+  const entries = Array.isArray(raw)
+    ? raw.map((p) => [p?.packageId, p?.price])
+    : typeof raw === "object"
+      ? Object.entries(raw)
+      : [];
+  const out = [];
+  for (const [id, value] of entries) {
+    if (value === "" || value === null || value === undefined) continue;
+    if (!CALL_PACKAGES.some((p) => p.id === id)) continue;
+    const price = Math.round(Number(value));
+    if (!Number.isFinite(price) || price < 1 || price > MAX_PACKAGE_PRICE)
+      return null; // galat price
+    if (!out.some((p) => p.packageId === id))
+      out.push({ packageId: id, price });
+  }
+  return out;
+};
 const feeOf = (price) =>
   Math.round(((Number(price) || 0) * PLATFORM_FEE_PERCENT) / 100);
 const cdn = (url) => (url ? convertS3UrlToCDN(url) : "");
@@ -250,6 +282,17 @@ exports.saveMyConsultant = async (req, res) => {
         );
     }
 
+    // NEW: har call time ka price. Na bheja ho (purana app) to purane price rahenge.
+    const packagePrices = cleanPackagePrices(b.packagePrices);
+    if (packagePrices === null)
+      return fail(
+        res,
+        400,
+        `Enter prices between ₹1 and ₹${MAX_PACKAGE_PRICE} for your call times.`,
+      );
+    if (packagePrices && !packagePrices.length)
+      return fail(res, 400, "Add a price for at least one call time.");
+
     const update = {
       name,
       role,
@@ -268,6 +311,7 @@ exports.saveMyConsultant = async (req, res) => {
       active: true,
     };
     if (callPrice !== undefined) update.callPrice = callPrice;
+    if (packagePrices) update.packagePrices = packagePrices;
 
     const saved = await Consultant.findOneAndUpdate(
       { user: req.userId },
@@ -410,6 +454,8 @@ exports.createBooking = async (req, res) => {
     const time = String(req.body?.time || "");
     const diff = dayDiff(dateKey);
     if (!pkg) return fail(res, 400, "Choose a valid package.");
+    if (!offers(c, pkg))
+      return fail(res, 400, "This consultant does not offer this call time.");
     if (!TIME_SLOTS.includes(time))
       return fail(res, 400, "Choose a valid time slot.");
     // timezone ke liye 1 din aage-peeche chalega, booking 7 din tak
@@ -518,6 +564,8 @@ exports.recordSession = async (req, res) => {
       (p) => p.id === req.body?.packageId,
     );
     if (!pkg) return fail(res, 400, "Choose a valid package.");
+    if (kind === "call" && !offers(c, pkg))
+      return fail(res, 400, "This consultant does not offer this call time.");
 
     // NEW: call me badhaya time (5-5 min, zyada se zyada 60 min)
     const extendedSeconds =
@@ -673,6 +721,8 @@ exports.createCallRequest = async (req, res) => {
 
     const pkg = CALL_PACKAGES.find((p) => p.id === req.body?.packageId);
     // NEW: price + platform fee server khud nikalta hai (frontend ka bheja price nahi maana jata)
+    if (pkg && !offers(c, pkg))
+      return fail(res, 400, "This consultant does not offer this call time.");
     const price = pkg
       ? callPriceOf(c, pkg)
       : Number(c.callPrice) > 0

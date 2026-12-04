@@ -25,6 +25,14 @@ const consultantSchema = new Schema(
     rateMultiplier: { type: Number, enum: [1, 1.2, 1.4], default: 1 },
     // NEW: consultant ka apna rate (₹ per minute). 0 = purana rateMultiplier wala price
     callPrice: { type: Number, min: 0, max: 10000, default: 0 },
+    // NEW: har call time ka alag price (consultant khud bharta hai). Khaali = purana callPrice / multiplier
+    packagePrices: [
+      {
+        _id: false,
+        packageId: { type: String, required: true },
+        price: { type: Number, min: 1, max: 100000, required: true },
+      },
+    ],
     tone: { type: String, maxlength: 20, default: "rose" },
     // Admin verify karega
     verified: { type: Boolean, default: false },
