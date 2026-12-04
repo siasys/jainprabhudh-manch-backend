@@ -1,5 +1,7 @@
 const asyncHandler = require("express-async-handler");
+const mongoose = require("mongoose");
 const AdminUser = require("../model/adminUserModel");
+const User = require("../../model/UserRegistrationModels/userModel");
 const { ALL_PERMISSION_KEYS, ROLES } = require("../config/permissions");
 const { successResponse, errorResponse } = require("../../utils/apiResponse");
 const { logAction } = require("../utils/audit");
@@ -8,15 +10,23 @@ const { logAction } = require("../utils/audit");
 const findInvalidPermissions = (perms = []) =>
   perms.filter((p) => !ALL_PERMISSION_KEYS.includes(p));
 
+/** Display name for an app user */
+const nameOf = (u) =>
+  u?.fullName ||
+  `${u?.firstName || ""} ${u?.lastName || ""}`.trim() ||
+  u?.businessName ||
+  u?.sadhuName ||
+  u?.tirthName ||
+  "User";
+
 /**
  * Can `actor` manage `target`?
  *
- * Rules:
  *  - The Trustee sits at the top — nobody can manage them
  *  - The Trustee can manage everyone else
  *  - A CEO can only manage members they created themselves
  *  - One CEO cannot manage another CEO
- *  - Nobody can manage their own account through these routes
+ *  - Nobody can manage their own access through these routes
  */
 const canManage = (actor, target) => {
   if (target.role === ROLES.TRUSTEE) return false;
@@ -34,25 +44,108 @@ const canManage = (actor, target) => {
 
 const NO_ACCESS_MSG = "You don't have permission to manage this member";
 
-/* ───────────── GET /api/admin-panel/team ───────────── */
+/**
+ * Tells the person they have been given, changed or removed access.
+ * Never throws — a failed notification shouldn't block the main action.
+ */
+const notifyUser = async (userId, type, message) => {
+  try {
+    const Notification = mongoose.model("Notification");
+    await Notification.create({
+      senderId: userId,
+      receiverId: userId,
+      type,
+      message,
+    });
+  } catch (e) {
+    console.error("[adminPanel] admin access notification failed:", e.message);
+  }
+};
+
+/* ═══════════════════════════════════════════════
+   GET /api/admin-panel/team/search-users
+   CEO picks a team member from the app's own users
+   ═══════════════════════════════════════════════ */
+const searchUsers = asyncHandler(async (req, res) => {
+  const { q = "" } = req.query;
+
+  if (q.trim().length < 2) {
+    return successResponse(res, { users: [] }, "Type at least 2 characters");
+  }
+
+  const rx = new RegExp(q.trim(), "i");
+
+  const users = await User.find({
+    accountStatus: { $ne: "deactivated" },
+    $or: [
+      { fullName: rx },
+      { firstName: rx },
+      { lastName: rx },
+      { email: rx },
+      { phoneNumber: rx },
+      { jainAadharNumber: rx },
+    ],
+  })
+    .select(AdminUser.USER_FIELDS + " location city state")
+    .limit(15)
+    .lean();
+
+  // Flag the ones who already have admin access
+  const ids = users.map((u) => u._id);
+  const existing = await AdminUser.find({ user: { $in: ids } })
+    .select("user role")
+    .lean();
+
+  const map = {};
+  existing.forEach((a) => (map[String(a.user)] = a.role));
+
+  const data = users.map((u) => ({
+    _id: u._id,
+    name: nameOf(u),
+    email: u.email || "",
+    phone: u.phoneNumber || "",
+    profilePicture: u.profilePicture || "",
+    accountType: u.accountType,
+    jainAadharStatus: u.jainAadharStatus,
+    jainAadharNumber: u.jainAadharNumber || "",
+    city: u.location?.city || u.city || "",
+    state: u.location?.state || u.state || "",
+    alreadyAdmin: !!map[String(u._id)],
+    existingRole: map[String(u._id)] || null,
+  }));
+
+  return successResponse(res, { users: data }, "OK");
+});
+
+/* ═══════════════════════════════════════════════
+   GET /api/admin-panel/team
+   ═══════════════════════════════════════════════ */
 const listMembers = asyncHandler(async (req, res) => {
   const { search = "", role, status } = req.query;
 
   const query = {};
-  if (search.trim()) {
-    query.$or = [
-      { name: { $regex: search.trim(), $options: "i" } },
-      { email: { $regex: search.trim(), $options: "i" } },
-      { designation: { $regex: search.trim(), $options: "i" } },
-    ];
-  }
   if (role) query.role = role;
   if (status === "active") query.isActive = true;
   if (status === "inactive") query.isActive = false;
 
-  const members = await AdminUser.find(query)
-    .populate("createdBy", "name role")
+  let members = await AdminUser.find(query)
+    .populate("user", AdminUser.USER_FIELDS)
+    .populate({ path: "createdBy", populate: { path: "user", select: "fullName firstName lastName" } })
     .sort({ createdAt: -1 });
+
+  // Search runs on the linked user's details, so it happens after populate
+  if (search.trim()) {
+    const rx = new RegExp(search.trim(), "i");
+    members = members.filter((m) => {
+      const s = m.toSafeJSON();
+      return (
+        rx.test(s.name) ||
+        rx.test(s.email || "") ||
+        rx.test(s.phone || "") ||
+        rx.test(m.designation || "")
+      );
+    });
+  }
 
   return successResponse(
     res,
@@ -60,17 +153,21 @@ const listMembers = asyncHandler(async (req, res) => {
       ...m.toSafeJSON(),
       // raw permissions too — needed by the edit screen's checkboxes
       rawPermissions: m.permissions,
-      createdBy: m.createdBy || null,
+      createdBy: m.createdBy
+        ? { _id: m.createdBy._id, name: nameOf(m.createdBy.user), role: m.createdBy.role }
+        : null,
     })),
     "OK",
   );
 });
 
-/* ───────────── GET /api/admin-panel/team/:id ───────────── */
+/* ═══════════════════════════════════════════════
+   GET /api/admin-panel/team/:id
+   ═══════════════════════════════════════════════ */
 const getMember = asyncHandler(async (req, res) => {
   const member = await AdminUser.findById(req.params.id).populate(
-    "createdBy",
-    "name role",
+    "user",
+    AdminUser.USER_FIELDS,
   );
   if (!member) return errorResponse(res, "Member not found", 404);
 
@@ -81,33 +178,38 @@ const getMember = asyncHandler(async (req, res) => {
   );
 });
 
-/* ───────────── POST /api/admin-panel/team ─────────────
-   Trustee / CEO only. Only the Trustee can create a CEO. */
+/* ═══════════════════════════════════════════════
+   POST /api/admin-panel/team
+   Body: { userId, role, permissions, designation }
+
+   No password is created. The person signs in to the app
+   as usual and switches across.
+   ═══════════════════════════════════════════════ */
 const createMember = asyncHandler(async (req, res) => {
   const {
-    name,
-    email,
-    phone,
-    password,
-    designation,
+    userId,
+    designation = "",
     role = ROLES.MEMBER,
     permissions = [],
   } = req.body;
 
-  if (!name || !email || !password) {
-    return errorResponse(res, "Name, email and password are required", 400);
-  }
-  if (String(password).length < 6) {
-    return errorResponse(res, "Password must be at least 6 characters", 400);
+  if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+    return errorResponse(res, "Please pick an app user", 400);
   }
 
-  const exists = await AdminUser.findOne({
-    email: String(email).toLowerCase().trim(),
-  });
-  if (exists) return errorResponse(res, "This email is already registered", 400);
+  const user = await User.findById(userId).select(AdminUser.USER_FIELDS);
+  if (!user) return errorResponse(res, "That app user no longer exists", 404);
+  if (user.accountStatus === "deactivated") {
+    return errorResponse(res, "That app account is suspended", 400);
+  }
+
+  const exists = await AdminUser.findOne({ user: userId });
+  if (exists) {
+    return errorResponse(res, "This person already has admin access", 400);
+  }
 
   // Role rules:
-  //  - A Trustee is never created through the API (seed script only)
+  //  - A Trustee is never created here (seed script only)
   //  - Only the Trustee can create a CEO
   //  - Everyone else becomes a member
   let finalRole = ROLES.MEMBER;
@@ -125,59 +227,75 @@ const createMember = asyncHandler(async (req, res) => {
   }
 
   const member = await AdminUser.create({
-    name: name.trim(),
-    email: String(email).toLowerCase().trim(),
-    phone,
-    password, // plain text — the pre-save hook hashes it
-    designation,
+    user: userId,
+    designation: designation.trim(),
     role: finalRole,
     permissions: finalPermissions,
     createdBy: req.admin._id,
   });
 
+  await member.populate("user", AdminUser.USER_FIELDS);
+
+  await notifyUser(
+    userId,
+    "admin_access_granted",
+    finalRole === ROLES.CEO
+      ? "Aapko Jain Prabuddh Manch ka admin panel access mila hai (CEO). Laptop se jaintva.com kholein aur sidebar me 'Switch to Admin Panel' dabayein."
+      : `Aapko admin panel ka access mila hai${designation ? ` — ${designation}` : ""}. Laptop se jaintva.com kholein aur sidebar me 'Switch to Admin Panel' dabayein.`,
+  );
+
   await logAction(req, {
     action: "team.create",
     targetType: "AdminUser",
     targetId: member._id,
-    description: `Created ${member.name} as ${finalRole}`,
-    meta: { permissions: finalPermissions },
+    description: `Gave ${nameOf(user)} ${finalRole} access`,
+    meta: { permissions: finalPermissions, userId: String(userId) },
   });
 
-  return successResponse(res, member.toSafeJSON(), "Member created", 201);
+  return successResponse(res, member.toSafeJSON(), "Access granted", 201);
 });
 
-/* ───────────── PUT /api/admin-panel/team/:id ─────────────
-   Update basic details */
+/* ═══════════════════════════════════════════════
+   PUT /api/admin-panel/team/:id
+   Only the designation can be changed here — name, email
+   and phone belong to the person's app account.
+   ═══════════════════════════════════════════════ */
 const updateMember = asyncHandler(async (req, res) => {
-  const { name, phone, designation } = req.body;
+  const { designation } = req.body;
 
-  const member = await AdminUser.findById(req.params.id);
+  const member = await AdminUser.findById(req.params.id).populate(
+    "user",
+    AdminUser.USER_FIELDS,
+  );
   if (!member) return errorResponse(res, "Member not found", 404);
 
   if (!canManage(req.admin, member)) {
     return errorResponse(res, NO_ACCESS_MSG, 403);
   }
 
-  if (name) member.name = name.trim();
-  if (phone !== undefined) member.phone = phone;
-  if (designation !== undefined) member.designation = designation;
+  if (designation !== undefined) member.designation = designation.trim();
   await member.save();
 
   await logAction(req, {
     action: "team.update",
     targetType: "AdminUser",
     targetId: member._id,
-    description: `Updated details for ${member.name}`,
+    description: `Updated the designation for ${member.toSafeJSON().name}`,
   });
 
   return successResponse(res, member.toSafeJSON(), "Member updated");
 });
 
-/* ───────────── PUT /api/admin-panel/team/:id/permissions ───────────── */
+/* ═══════════════════════════════════════════════
+   PUT /api/admin-panel/team/:id/permissions
+   ═══════════════════════════════════════════════ */
 const updatePermissions = asyncHandler(async (req, res) => {
   const { permissions = [] } = req.body;
 
-  const member = await AdminUser.findById(req.params.id);
+  const member = await AdminUser.findById(req.params.id).populate(
+    "user",
+    AdminUser.USER_FIELDS,
+  );
   if (!member) return errorResponse(res, "Member not found", 404);
 
   if (!canManage(req.admin, member)) {
@@ -201,20 +319,31 @@ const updatePermissions = asyncHandler(async (req, res) => {
   member.permissions = permissions;
   await member.save();
 
+  await notifyUser(
+    member.user._id,
+    "admin_access_changed",
+    "Aapke admin panel access me badlav hua hai. Panel kholkar dekh lein ki ab kya-kya available hai.",
+  );
+
   await logAction(req, {
     action: "team.permissions_update",
     targetType: "AdminUser",
     targetId: member._id,
-    description: `Updated permissions for ${member.name} (${permissions.length} granted)`,
+    description: `Updated permissions for ${member.toSafeJSON().name} (${permissions.length} granted)`,
     meta: { before, after: permissions },
   });
 
   return successResponse(res, member.toSafeJSON(), "Permissions updated");
 });
 
-/* ───────────── PATCH /api/admin-panel/team/:id/toggle ───────────── */
+/* ═══════════════════════════════════════════════
+   PATCH /api/admin-panel/team/:id/toggle
+   ═══════════════════════════════════════════════ */
 const toggleActive = asyncHandler(async (req, res) => {
-  const member = await AdminUser.findById(req.params.id);
+  const member = await AdminUser.findById(req.params.id).populate(
+    "user",
+    AdminUser.USER_FIELDS,
+  );
   if (!member) return errorResponse(res, "Member not found", 404);
 
   if (!canManage(req.admin, member)) {
@@ -224,61 +353,73 @@ const toggleActive = asyncHandler(async (req, res) => {
   member.isActive = !member.isActive;
   await member.save();
 
+  await notifyUser(
+    member.user._id,
+    member.isActive ? "admin_access_granted" : "admin_access_revoked",
+    member.isActive
+      ? "Aapka admin panel access dobara chaalu kar diya gaya hai."
+      : "Aapka admin panel access band kar diya gaya hai. App normal chalti rahegi.",
+  );
+
   await logAction(req, {
     action: member.isActive ? "team.activate" : "team.deactivate",
     targetType: "AdminUser",
     targetId: member._id,
-    description: `${member.isActive ? "Activated" : "Deactivated"} ${member.name}`,
+    description: `${member.isActive ? "Restored" : "Turned off"} admin access for ${member.toSafeJSON().name}`,
   });
 
   return successResponse(
     res,
     { isActive: member.isActive },
-    member.isActive ? "Member activated" : "Member deactivated",
+    member.isActive ? "Access restored" : "Access turned off",
   );
 });
 
-/* ───────────── PUT /api/admin-panel/team/:id/reset-password ───────────── */
-const resetMemberPassword = asyncHandler(async (req, res) => {
-  const { newPassword } = req.body;
-  if (!newPassword || String(newPassword).length < 6) {
-    return errorResponse(res, "Password must be at least 6 characters", 400);
-  }
-
-  const member = await AdminUser.findById(req.params.id).select("+password");
+/* ═══════════════════════════════════════════════
+   DELETE /api/admin-panel/team/:id
+   Removes admin access. The app account is untouched.
+   ═══════════════════════════════════════════════ */
+const removeMember = asyncHandler(async (req, res) => {
+  const member = await AdminUser.findById(req.params.id).populate(
+    "user",
+    AdminUser.USER_FIELDS,
+  );
   if (!member) return errorResponse(res, "Member not found", 404);
-
-  if (member.role === ROLES.TRUSTEE) {
-    return errorResponse(
-      res,
-      "Nobody can reset the Trustee's password. The Trustee can change it from Settings.",
-      403,
-    );
-  }
 
   if (!canManage(req.admin, member)) {
     return errorResponse(res, NO_ACCESS_MSG, 403);
   }
 
-  member.password = newPassword;
-  await member.save();
+  const name = member.toSafeJSON().name;
+  const userId = member.user?._id;
+
+  await member.deleteOne();
+
+  if (userId) {
+    await notifyUser(
+      userId,
+      "admin_access_revoked",
+      "Aapka admin panel access hata diya gaya hai. Aapka Jaintva account normal chalta rahega.",
+    );
+  }
 
   await logAction(req, {
-    action: "team.password_reset",
+    action: "team.remove",
     targetType: "AdminUser",
-    targetId: member._id,
-    description: `Reset password for ${member.name}`,
+    targetId: req.params.id,
+    description: `Removed admin access for ${name}`,
   });
 
-  return successResponse(res, null, "Password reset");
+  return successResponse(res, null, "Admin access removed");
 });
 
 module.exports = {
+  searchUsers,
   listMembers,
   getMember,
   createMember,
   updateMember,
   updatePermissions,
   toggleActive,
-  resetMemberPassword,
+  removeMember,
 };

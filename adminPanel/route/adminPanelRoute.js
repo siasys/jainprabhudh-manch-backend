@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 
 const { protectAdmin, can, roleOnly, ROLES } = require("../middleware/adminAuth");
+const { authMiddleware } = require("../../middlewares/authMiddlewares");
 const auth = require("../controller/adminAuthController");
 const team = require("../controller/adminTeamController");
 const dashboard = require("../controller/adminDashboardController");
@@ -16,18 +17,17 @@ const matrimonial = require("../controller/adminMatrimonialController");
 const tirth = require("../controller/adminTirthController");
 const tirthSettlement = require("../../controller/TirthControllers/tirthDonationController");
 
-/* ───────────── PUBLIC ───────────── */
-router.post("/auth/login", auth.login);
-
-router.post("/auth/forgot-password", auth.forgotPassword);
-router.post("/auth/verify-reset-code", auth.verifyResetCode);
-router.post("/auth/reset-password", auth.resetPassword);
+/* ───────────── APP TOKEN SE (admin token se nahi) ─────────────
+   Ye do route app ke normal login se chalte hain. Ek batata hai ki
+   button dikhana hai ya nahi, doosra admin token deta hai. */
+router.get("/auth/check", authMiddleware, auth.checkAdminAccess);
+router.post("/auth/switch", authMiddleware, auth.switchToAdmin);
 
 /* ───────────── PROTECTED — neeche sab protected hain ───────────── */
 router.use(protectAdmin);
 
 router.get("/auth/me", auth.getMe);
-router.put("/auth/change-password", auth.changePassword);
+
 
 // Permission master list — assign screen ke liye
 router.get("/permissions", auth.getPermissionList);
@@ -38,9 +38,18 @@ router.get("/dashboard/stats", dashboard.getStats);
 // Audit log
 router.get("/audit", can("audit.view"), dashboard.getAuditLogs);
 
-/* ───────────── TEAM MANAGEMENT ─────────────
-   Dekhna: permission se. Banana/badalna: sirf trustee/ceo */
+/* ───────────── TEAM MANAGEMENT ───────────── */
 const SENIOR = [ROLES.TRUSTEE, ROLES.CEO];
+
+router.get("/team/search-users", roleOnly(...SENIOR), team.searchUsers);
+router.get("/team", can("team.view"), team.listMembers);
+router.get("/team/:id", can("team.view"), team.getMember);
+
+router.post("/team", roleOnly(...SENIOR), team.createMember);
+router.put("/team/:id", roleOnly(...SENIOR), team.updateMember);
+router.put("/team/:id/permissions", roleOnly(...SENIOR), team.updatePermissions);
+router.patch("/team/:id/toggle", roleOnly(...SENIOR), team.toggleActive);
+router.delete("/team/:id", roleOnly(...SENIOR), team.removeMember);
 
 /* ───────────── USERS ─────────────
    Existing getAllUsers controller reuse kar rahe hain.
@@ -58,7 +67,7 @@ router.get("/team/:id", can("team.view"), team.getMember);
 router.post("/team", roleOnly(...SENIOR), team.createMember);
 router.put("/team/:id", roleOnly(...SENIOR), team.updateMember);
 router.put("/team/:id/permissions", roleOnly(...SENIOR), team.updatePermissions);
-router.put("/team/:id/reset-password", roleOnly(...SENIOR), team.resetMemberPassword);
+// router.put("/team/:id/reset-password", roleOnly(...SENIOR), team.resetMemberPassword);
 router.patch("/team/:id/toggle", roleOnly(...SENIOR), team.toggleActive);
 
 

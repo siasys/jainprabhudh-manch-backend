@@ -1,37 +1,24 @@
 /**
- * ADMIN PANEL — AdminUser model
+ * ADMIN PANEL — AdminUser
  *
- * NOTE: the model is named "AdminUser", deliberately different from the
- * older "Admin" model. Collection: adminusers
+ * This record no longer holds a person's details. It only says WHICH app
+ * user has admin access and WHAT that access is. Name, email, phone and
+ * photo all come from the linked User, so they stay in one place.
+ *
+ * Collection: adminusers
  */
 
 const mongoose = require("mongoose");
-const bcrypt = require("bcrypt");
 const { ROLES, FULL_ACCESS_ROLES } = require("../config/permissions");
 
 const adminUserSchema = new mongoose.Schema(
   {
-    name: {
-      type: String,
-      required: [true, "Name is required"],
-      trim: true,
-    },
-    email: {
-      type: String,
-      required: [true, "Email is required"],
-      unique: true,
-      lowercase: true,
-      trim: true,
-    },
-    phone: {
-      type: String,
-      trim: true,
-    },
-    password: {
-      type: String,
-      required: [true, "Password is required"],
-      minlength: [6, "Password must be at least 6 characters"],
-      select: false, // excluded from queries by default
+    // The app account this access belongs to
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: [true, "An app user must be linked"],
+      unique: true, // one admin record per user
     },
 
     role: {
@@ -50,11 +37,6 @@ const adminUserSchema = new mongoose.Schema(
     designation: {
       type: String,
       trim: true, // e.g. "Post Moderator", "Tirth Head"
-    },
-
-    profilePicture: {
-      type: String,
-      default: "",
     },
 
     isActive: {
@@ -76,22 +58,7 @@ const adminUserSchema = new mongoose.Schema(
 
 adminUserSchema.index({ role: 1, isActive: 1 });
 
-/* ───────────── Password hashing ─────────────
-   IMPORTANT: always pass a PLAIN password to create/save.
-   This hook does the hashing. Never hash manually beforehand,
-   or the password gets double-hashed and login will fail.
------------------------------------------------- */
-adminUserSchema.pre("save", async function (next) {
-  if (!this.isModified("password")) return next();
-  this.password = await bcrypt.hash(this.password, 10);
-  next();
-});
-
 /* ───────────── Methods ───────────── */
-
-adminUserSchema.methods.matchPassword = function (entered) {
-  return bcrypt.compare(entered, this.password);
-};
 
 // Permission check — always true for Trustee and CEO
 adminUserSchema.methods.can = function (permission) {
@@ -99,17 +66,35 @@ adminUserSchema.methods.can = function (permission) {
   return this.permissions.includes(permission);
 };
 
-// Safe object for the frontend (password stripped out)
+/**
+ * Safe object for the frontend.
+ * Call .populate("user") first, otherwise name and email come back empty.
+ */
 adminUserSchema.methods.toSafeJSON = function () {
   const { ALL_PERMISSION_KEYS } = require("../config/permissions");
+  const u = this.user && this.user.firstName !== undefined ? this.user : null;
+
+  const name = u
+    ? u.fullName ||
+      `${u.firstName || ""} ${u.lastName || ""}`.trim() ||
+      u.businessName ||
+      u.sadhuName ||
+      u.tirthName ||
+      "User"
+    : "";
+
   return {
     _id: this._id,
-    name: this.name,
-    email: this.email,
-    phone: this.phone,
+    userId: u ? u._id : this.user,
+    name,
+    email: u ? u.email : "",
+    phone: u ? u.phoneNumber : "",
+    profilePicture: u ? u.profilePicture : "",
+    accountType: u ? u.accountType : "",
+    jainAadharNumber: u ? u.jainAadharNumber : "",
+    jainAadharStatus: u ? u.jainAadharStatus : "",
     role: this.role,
     designation: this.designation,
-    profilePicture: this.profilePicture,
     isActive: this.isActive,
     // Full-access roles receive the complete list so the frontend's
     // can() check stays consistent with the backend's
@@ -120,5 +105,10 @@ adminUserSchema.methods.toSafeJSON = function () {
     createdAt: this.createdAt,
   };
 };
+
+/** Fields a populate("user") needs for toSafeJSON to work */
+adminUserSchema.statics.USER_FIELDS =
+  "firstName lastName fullName businessName sadhuName tirthName email " +
+  "phoneNumber profilePicture accountType jainAadharNumber jainAadharStatus accountStatus";
 
 module.exports = mongoose.model("AdminUser", adminUserSchema);

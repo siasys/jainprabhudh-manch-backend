@@ -50,6 +50,9 @@ const notificationSchema = new mongoose.Schema(
         "order_status",
         // NEW: sadhu ne naya niyam post kiya
         "sadhu_niyam",
+                "admin_access_granted",
+        "admin_access_changed",
+        "admin_access_revoked",
       ],
       required: true,
     },

@@ -4,10 +4,11 @@ const { ROLES, ALL_PERMISSION_KEYS } = require("../config/permissions");
 const { errorResponse } = require("../../utils/apiResponse");
 
 /**
- * Verifies the token and sets req.admin.
+ * Verifies the admin token and loads the admin record with its app user.
  *
- * NOTE: ADMIN_JWT_SECRET is deliberately different from the user-side
- * JWT_SECRET, so a user token cannot be used on admin APIs (or vice versa).
+ * The admin token is issued only by the "switch" route, which checks the
+ * person's normal app login first. It is signed with ADMIN_JWT_SECRET so a
+ * plain app token can never reach an admin route, and vice versa.
  */
 const protectAdmin = async (req, res, next) => {
   try {
@@ -19,32 +20,41 @@ const protectAdmin = async (req, res, next) => {
     const token = header.split(" ")[1];
     const decoded = jwt.verify(token, process.env.ADMIN_JWT_SECRET);
 
-    const admin = await AdminUser.findById(decoded.id);
-    if (!admin) return errorResponse(res, "Admin account not found", 401);
+    const admin = await AdminUser.findById(decoded.id).populate(
+      "user",
+      AdminUser.USER_FIELDS,
+    );
+
+    if (!admin) return errorResponse(res, "Admin access not found", 401);
     if (!admin.isActive)
-      return errorResponse(res, "Your account has been deactivated", 403);
+      return errorResponse(res, "Your admin access has been turned off", 403);
+
+    // The app account behind this access must still be usable
+    if (!admin.user)
+      return errorResponse(res, "The linked app account no longer exists", 401);
+    if (admin.user.accountStatus === "deactivated")
+      return errorResponse(res, "Your app account has been suspended", 403);
 
     req.admin = admin;
 
     /* ── Compatibility bridge ──────────────────────────────────
-       Some existing controllers (e.g. Jain Aadhar verification)
-       check req.user.role === 'superadmin'. We set a compatible
-       shape here so those routes work from the admin panel
-       without modifying them.
+       Some existing controllers check req.user.role === 'superadmin'.
+       We set a compatible shape so those routes work from the admin
+       panel without being modified.
     ---------------------------------------------------------- */
     req.user = {
-      _id: admin._id,
+      _id: admin.user._id,
       role: "superadmin",
       adminPermissions: ALL_PERMISSION_KEYS,
-      fullName: admin.name,
-      email: admin.email,
+      fullName: admin.user.fullName,
+      email: admin.user.email,
     };
-    req.userId = admin._id;
+    req.userId = admin.user._id;
 
     next();
   } catch (err) {
     if (err.name === "TokenExpiredError") {
-      return errorResponse(res, "Your session has expired. Please sign in again.", 401);
+      return errorResponse(res, "Your session has expired. Please switch again.", 401);
     }
     return errorResponse(res, "Invalid authentication token", 401);
   }
@@ -64,7 +74,6 @@ const can = (permission) => (req, res, next) => {
 
 /**
  * Role guard — for Trustee / CEO only actions.
- * Usage: roleOnly(ROLES.TRUSTEE, ROLES.CEO)
  */
 const roleOnly = (...roles) => (req, res, next) => {
   if (!req.admin) return errorResponse(res, "Not authenticated", 401);
