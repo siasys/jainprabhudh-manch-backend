@@ -45,6 +45,39 @@ const cleanLink = (v) => {
   }
 };
 
+// NEW: portfolio project — 3 tak images + 1 PDF
+const MAX_PROJECT_IMAGES = 3;
+const cdnOf = (url) => (url ? convertS3UrlToCDN(url) : "");
+// jobPost me aayi sirf images (video nahi)
+const uploadedImages = (req) =>
+  (req.files?.jobPost || [])
+    .filter((f) => f.location && String(f.mimetype).startsWith("image/"))
+    .map((f) => convertS3UrlToCDN(f.location));
+// jobPdf me aayi PDF
+const uploadedPdf = (req) => {
+  const f = req.files?.jobPdf?.[0];
+  return f?.location && f.mimetype === "application/pdf"
+    ? convertS3UrlToCDN(f.location)
+    : "";
+};
+// purane project me sirf "image" hai — use images list me badlo
+const imagesOf = (p) =>
+  Array.isArray(p?.images) && p.images.length
+    ? p.images.filter(Boolean)
+    : p?.image
+      ? [p.image]
+      : [];
+const portfolioView = (p) => {
+  const item = p?._doc || p || {};
+  const images = imagesOf(item).map(cdnOf);
+  return {
+    ...item,
+    image: images[0] || "",
+    images,
+    pdf: cdnOf(item.pdf),
+  };
+};
+
 const cleanPackages = (raw) => {
   const list = parseJSON(raw, []);
   if (!Array.isArray(list)) return [];
@@ -169,11 +202,9 @@ exports.getAllFreelancers = async (req, res) => {
       gallery: Array.isArray(item.gallery)
         ? item.gallery.filter(Boolean).map((g) => convertS3UrlToCDN(g))
         : [],
+      // UPDATED: images list + pdf bhi (purane project me image -> images[0])
       portfolio: Array.isArray(item.portfolio)
-        ? item.portfolio.map((p) => ({
-            ...(p._doc || p),
-            image: p.image ? convertS3UrlToCDN(p.image) : "",
-          }))
+        ? item.portfolio.map(portfolioView)
         : [],
       user: item.user
         ? {
@@ -446,14 +477,18 @@ exports.addPortfolioItem = async (req, res) => {
     }
     const demoLink = link.value;
 
-    let image = "";
-    if (req.files?.jobPost?.[0]?.location) {
-      image = convertS3UrlToCDN(req.files.jobPost[0].location);
-    }
+    // UPDATED: 3 tak images (jobPost) + 1 PDF (jobPdf). Pehli image = "image" (purane app ke liye)
+    const images = uploadedImages(req).slice(0, MAX_PROJECT_IMAGES);
+    const image = images[0] || "";
+    const pdf = uploadedPdf(req);
 
     const updated = await Freelancer.findByIdAndUpdate(
       id,
-      { $push: { portfolio: { title, description, demoLink, image } } },
+      {
+        $push: {
+          portfolio: { title, description, demoLink, image, images, pdf },
+        },
+      },
       { new: true },
     );
 
@@ -478,6 +513,7 @@ exports.addPortfolioItem = async (req, res) => {
 // ================= NEW: EDIT PORTFOLIO ITEM =================
 // PUT /freelancer/portfolio/:id/:itemId  — title / description / demoLink badlo,
 // nayi image (jobPost) aaye to image badlo, removeImage = "true" ho to image hatao.
+// NEW: keepImages (JSON) + jobPost = 3 tak images; jobPdf = PDF; removePdf = "true" = PDF hatao.
 exports.updatePortfolioItem = async (req, res) => {
   try {
     const { id, itemId } = req.params;
@@ -507,13 +543,45 @@ exports.updatePortfolioItem = async (req, res) => {
       }
       set["portfolio.$.demoLink"] = link.value;
     }
-    if (req.files?.jobPost?.[0]?.location) {
-      set["portfolio.$.image"] = convertS3UrlToCDN(
-        req.files.jobPost[0].location,
+    // NEW: keepImages = JSON list (jo purani images rakhni hai) + nayi images (jobPost) — max 3
+    const keepList = parseJSON(req.body.keepImages, null);
+    const newImages = uploadedImages(req);
+    if (Array.isArray(keepList)) {
+      const current = await Freelancer.findOne(
+        { _id: id, "portfolio._id": itemId },
+        { "portfolio.$": 1 },
+      ).lean();
+      const item = current?.portfolio?.[0];
+      if (!item) {
+        return res
+          .status(404)
+          .json({ success: false, message: "Project not found." });
+      }
+      // sirf isi project ki images rakhi ja sakti hai
+      const existing = imagesOf(item);
+      const allowed = new Set([...existing, ...existing.map(cdnOf)]);
+      const keep = keepList.filter(
+        (u) => typeof u === "string" && allowed.has(u),
       );
+      const images = [...new Set([...keep, ...newImages])].slice(
+        0,
+        MAX_PROJECT_IMAGES,
+      );
+      set["portfolio.$.images"] = images;
+      set["portfolio.$.image"] = images[0] || "";
+    } else if (newImages.length) {
+      // purana tarika: nayi image se badlo
+      set["portfolio.$.image"] = newImages[0];
+      set["portfolio.$.images"] = newImages.slice(0, MAX_PROJECT_IMAGES);
     } else if (String(req.body.removeImage) === "true") {
       set["portfolio.$.image"] = "";
+      set["portfolio.$.images"] = [];
     }
+
+    // NEW: PDF badlo / hatao
+    const newPdf = uploadedPdf(req);
+    if (newPdf) set["portfolio.$.pdf"] = newPdf;
+    else if (String(req.body.removePdf) === "true") set["portfolio.$.pdf"] = "";
 
     const updated = await Freelancer.findOneAndUpdate(
       { _id: id, "portfolio._id": itemId },

@@ -32,6 +32,10 @@ const CALL_PACKAGES = [
   { id: "quick", label: "Quick call", price: 50, minutes: 5 },
   { id: "focus", label: "Focused call", price: 100, minutes: 10 },
   { id: "deep", label: "Deep dive", price: 200, minutes: 20 },
+  // NEW: lambi calls (frontend consultantData.js jaisa)
+  { id: "extended", label: "Extended call", price: 300, minutes: 30 },
+  { id: "strategy", label: "Strategy call", price: 450, minutes: 45 },
+  { id: "full-session", label: "Full session", price: 600, minutes: 60 },
 ];
 const CHAT_PACKAGES = [
   { id: "chat-1", label: "Quick chat", price: 50, days: 1 },
@@ -47,10 +51,23 @@ const CATEGORIES = [
   "Education",
   "Technology",
 ];
-const RESPONSE_TIMES = ["5 min", "10 min", "15 min", "30 min"];
+// UPDATED: naye options (frontend ConsultantProfileForm jaisa)
+const RESPONSE_TIMES = [
+  "5 min",
+  "10 min",
+  "15 min",
+  "20 min",
+  "30 min",
+  "45 min",
+  "60 min",
+  "90 min",
+  "120 min",
+];
 const RATES = [1, 1.2, 1.4];
 const TONES = ["rose", "indigo", "emerald", "amber", "violet", "sky"];
 const CALL_REQUEST_MINUTES = 10; // room bhi 10 min me expire hota hai
+const PLATFORM_FEE_PERCENT = 25; // NEW: frontend consultantData.js jaisa
+const MAX_CALL_PRICE = 10000; // NEW: ₹ per minute ki upar ki limit
 
 const isId = (v) => mongoose.Types.ObjectId.isValid(String(v || ""));
 const same = (a, b) => !!a && !!b && String(a) === String(b);
@@ -67,6 +84,13 @@ const list = (v, maxItems, maxLen) => {
 };
 const priceFor = (base, multiplier) =>
   Math.round((base * (Number(multiplier) || 1)) / 10) * 10;
+// NEW: consultant ne apna rate (₹/min) diya ho to wahi, warna purana multiplier wala price
+const callPriceOf = (c, pkg) =>
+  Number(c?.callPrice) > 0
+    ? Math.round(Number(c.callPrice) * pkg.minutes)
+    : priceFor(pkg.price, c?.rateMultiplier);
+const feeOf = (price) =>
+  Math.round(((Number(price) || 0) * PLATFORM_FEE_PERCENT) / 100);
 const cdn = (url) => (url ? convertS3UrlToCDN(url) : "");
 const fail = (res, status, message) =>
   res.status(status).json({ success: false, message });
@@ -206,6 +230,26 @@ exports.saveMyConsultant = async (req, res) => {
     if (!languages.length || !tags.length)
       return fail(res, 400, "Add at least one language and one speciality.");
 
+    // NEW: apna rate (₹ per minute). Na bheja ho (purana app) to purana rate hi rahega.
+    let callPrice;
+    if (
+      b.callPrice !== undefined &&
+      b.callPrice !== null &&
+      b.callPrice !== ""
+    ) {
+      callPrice = Math.round(Number(b.callPrice) * 100) / 100;
+      if (
+        !Number.isFinite(callPrice) ||
+        callPrice < 1 ||
+        callPrice > MAX_CALL_PRICE
+      )
+        return fail(
+          res,
+          400,
+          `Enter a call price between ₹1 and ₹${MAX_CALL_PRICE} per minute.`,
+        );
+    }
+
     const update = {
       name,
       role,
@@ -223,6 +267,7 @@ exports.saveMyConsultant = async (req, res) => {
       online: b.online !== false && b.online !== "false",
       active: true,
     };
+    if (callPrice !== undefined) update.callPrice = callPrice;
 
     const saved = await Consultant.findOneAndUpdate(
       { user: req.userId },
@@ -245,13 +290,11 @@ exports.saveMyConsultant = async (req, res) => {
       .populate("user", "fullName profilePicture")
       .lean();
 
-    res
-      .status(200)
-      .json({
-        success: true,
-        message: "Consultant card saved.",
-        data: consultantView(saved),
-      });
+    res.status(200).json({
+      success: true,
+      message: "Consultant card saved.",
+      data: consultantView(saved),
+    });
   } catch (error) {
     serverError(res, "Save Consultant Error", error);
   }
@@ -385,7 +428,8 @@ exports.createBooking = async (req, res) => {
       packageId: pkg.id,
       packageLabel: pkg.label,
       minutes: pkg.minutes,
-      price: priceFor(pkg.price, c.rateMultiplier),
+      price: callPriceOf(c, pkg), // UPDATED: consultant ka apna rate
+      platformFee: feeOf(callPriceOf(c, pkg)),
       reminder: req.body?.reminder !== false,
     });
 
@@ -450,13 +494,11 @@ exports.updateBooking = async (req, res) => {
         message: `Booking on ${bk.dateKey} at ${bk.time} was cancelled.`,
       });
     }
-    res
-      .status(200)
-      .json({
-        success: true,
-        message: cancelling ? "Booking cancelled." : "Booking updated.",
-        data: bk,
-      });
+    res.status(200).json({
+      success: true,
+      message: cancelling ? "Booking cancelled." : "Booking updated.",
+      data: bk,
+    });
   } catch (error) {
     serverError(res, "Update Booking Error", error);
   }
@@ -477,7 +519,15 @@ exports.recordSession = async (req, res) => {
     );
     if (!pkg) return fail(res, 400, "Choose a valid package.");
 
-    const maxSeconds = kind === "call" ? pkg.minutes * 60 : 0;
+    // NEW: call me badhaya time (5-5 min, zyada se zyada 60 min)
+    const extendedSeconds =
+      kind === "call"
+        ? Math.min(
+            Math.max(0, Math.floor(Number(req.body?.extendedSeconds) || 0)),
+            3600,
+          )
+        : 0;
+    const maxSeconds = kind === "call" ? pkg.minutes * 60 + extendedSeconds : 0;
     const usedSeconds = Math.min(
       Math.max(0, Math.floor(Number(req.body?.usedSeconds) || 0)),
       maxSeconds,
@@ -508,9 +558,13 @@ exports.recordSession = async (req, res) => {
       packageLabel: pkg.label,
       minutes: kind === "chat" ? pkg.days : pkg.minutes,
       usedSeconds,
+      extendedSeconds,
       reason: txt(req.body?.reason, 20),
       notes: txt(req.body?.notes, 1000),
-      price: priceFor(pkg.price, kind === "call" ? c.rateMultiplier : 1),
+      // UPDATED: call = consultant ka apna rate, chat = pehle jaisa
+      price: kind === "call" ? callPriceOf(c, pkg) : priceFor(pkg.price, 1),
+      platformFee:
+        kind === "call" ? feeOf(callPriceOf(c, pkg)) : feeOf(pkg.price),
     });
 
     if (kind === "call" && usedSeconds > 0) {
@@ -578,14 +632,12 @@ exports.addReview = async (req, res) => {
       );
     }
     const stats = await recalcRating(c._id);
-    res
-      .status(200)
-      .json({
-        success: true,
-        message: "Feedback saved.",
-        data: review,
-        ...stats,
-      });
+    res.status(200).json({
+      success: true,
+      message: "Feedback saved.",
+      data: review,
+      ...stats,
+    });
   } catch (error) {
     if (error?.code === 11000) return fail(res, 409, "Please try again.");
     serverError(res, "Add Consultant Review Error", error);
@@ -594,6 +646,7 @@ exports.addReview = async (req, res) => {
 
 // ================= CALL REQUEST (ring) =================
 // POST /consultants/:id/call-request  body: { invite: "<roomId>.<secret>", packageId, bookingId }
+// UPDATED: price + platformFee bhi save / socket me jata hai
 // Customer ne video room banaya — consultant ko "Join" dikhana hai.
 exports.createCallRequest = async (req, res) => {
   try {
@@ -619,6 +672,13 @@ exports.createCallRequest = async (req, res) => {
       return fail(res, 403, "Call room not found.");
 
     const pkg = CALL_PACKAGES.find((p) => p.id === req.body?.packageId);
+    // NEW: price + platform fee server khud nikalta hai (frontend ka bheja price nahi maana jata)
+    const price = pkg
+      ? callPriceOf(c, pkg)
+      : Number(c.callPrice) > 0
+        ? Math.round(Number(c.callPrice) * room.minutes)
+        : 0;
+    const platformFee = feeOf(price);
     // purani pending call cancel
     await ConsultantCallRequest.updateMany(
       { from: req.userId, consultant: c._id, status: "pending" },
@@ -633,6 +693,8 @@ exports.createCallRequest = async (req, res) => {
       invite,
       minutes: room.minutes,
       packageLabel: pkg?.label || "",
+      price,
+      platformFee,
       expiresAt: new Date(Date.now() + CALL_REQUEST_MINUTES * 60000),
     });
 
@@ -643,6 +705,8 @@ exports.createCallRequest = async (req, res) => {
       invite,
       minutes: room.minutes,
       packageLabel: request.packageLabel,
+      price,
+      platformFee,
       from: {
         _id: String(req.userId),
         fullName: me.name,
@@ -657,12 +721,10 @@ exports.createCallRequest = async (req, res) => {
       message: `${me.name || "Someone"} is calling you for a ${room.minutes} min video call. Open Consultants to join.`,
     });
 
-    res
-      .status(201)
-      .json({
-        success: true,
-        data: { _id: request._id, status: request.status },
-      });
+    res.status(201).json({
+      success: true,
+      data: { _id: request._id, status: request.status },
+    });
   } catch (error) {
     serverError(res, "Create Call Request Error", error);
   }

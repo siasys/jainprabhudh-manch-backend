@@ -36,8 +36,11 @@ const freelancerSchema = new mongoose.Schema(
       {
         title: { type: String },
         description: { type: String },
-        image: { type: String },
+        image: { type: String }, // pehli image (purane data / app ke liye)
         demoLink: { type: String },
+        // NEW: project ki 3 tak images + 1 PDF
+        images: [{ type: String }],
+        pdf: { type: String, default: "" },
       },
     ],
     // NEW (Fiverr-style gig): sab optional — purani posts waise hi chalengi

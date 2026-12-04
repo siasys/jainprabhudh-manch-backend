@@ -11,6 +11,8 @@ const schema = new mongoose.Schema(
     guestIce: [mongoose.Schema.Types.Mixed],
     startedAt: Date,
     endedAt: Date,
+    // NEW: call extension (customer ne kitne minute badhaye)
+    extendedMinutes: { type: Number, default: 0 },
     expiresAt: { type: Date, required: true, expires: 0 },
   },
   { timestamps: true },

@@ -23,6 +23,8 @@ const consultantSchema = new Schema(
     online: { type: Boolean, default: true },
     responseTime: { type: String, maxlength: 20, default: "10 min" },
     rateMultiplier: { type: Number, enum: [1, 1.2, 1.4], default: 1 },
+    // NEW: consultant ka apna rate (₹ per minute). 0 = purana rateMultiplier wala price
+    callPrice: { type: Number, min: 0, max: 10000, default: 0 },
     tone: { type: String, maxlength: 20, default: "rose" },
     // Admin verify karega
     verified: { type: Boolean, default: false },
@@ -58,6 +60,7 @@ const bookingSchema = new Schema(
     packageLabel: { type: String, default: "" },
     minutes: { type: Number, required: true },
     price: { type: Number, default: 0 }, // sirf dikhane ke liye (payment coming soon)
+    platformFee: { type: Number, default: 0 }, // NEW: 25% platform fee (customer deta hai)
     paymentStatus: { type: String, default: "free_test" },
     reminder: { type: Boolean, default: true },
     status: {
@@ -92,9 +95,11 @@ const sessionSchema = new Schema(
     packageLabel: { type: String, default: "" },
     minutes: { type: Number, default: 0 }, // call = minutes, chat = days
     usedSeconds: { type: Number, default: 0 },
+    extendedSeconds: { type: Number, default: 0 }, // NEW: call me badhaya gaya time
     reason: { type: String, default: "" },
     notes: { type: String, maxlength: 1000, default: "" },
     price: { type: Number, default: 0 },
+    platformFee: { type: Number, default: 0 }, // NEW
     paymentStatus: { type: String, default: "free_test" },
     rating: { type: Number, min: 1, max: 5 },
   },
@@ -144,6 +149,9 @@ const callRequestSchema = new Schema(
     invite: { type: String, required: true, select: false }, // "<roomId>.<secret>"
     minutes: { type: Number, required: true },
     packageLabel: { type: String, default: "" },
+    // NEW: consultant ke popup me dikhane ke liye (server khud nikalta hai)
+    price: { type: Number, default: 0 },
+    platformFee: { type: Number, default: 0 },
     status: {
       type: String,
       enum: ["pending", "accepted", "declined", "cancelled"],
