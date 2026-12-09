@@ -65,6 +65,7 @@ require("./services/boostExpiry");
 const { startPostScheduler } = require("./services/Postscheduler");
 const path = require("path");
 const helmet = require("helmet");
+const compression = require("compression");
 //console.log("Loaded JWT_SECRET:", process.env.JWT_SECRET);
 const PORT = 4000;
 const { initializeWebSocket } = require("./websocket/socket");
@@ -163,6 +164,8 @@ app.set("trust proxy", 1);
 // connect to databse
 dbConnect();
 app.use(helmet());
+// ⚡ DATA: gzip all JSON/text responses (feeds shrink ~5-10x over mobile data)
+app.use(compression());
 
 // Middleware
 app.use(

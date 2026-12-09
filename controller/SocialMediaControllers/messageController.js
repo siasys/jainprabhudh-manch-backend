@@ -709,8 +709,12 @@ exports.getMessages = async (req, res) => {
       query.createdAt = { $lt: new Date(before) };
     }
 
-    // ⚡ limit aaye to utne hi LATEST messages (warna sab — purana behavior)
-    const pageSize = limit ? Math.min(parseInt(limit, 10) || 30, 100) : 0;
+    // ⚡ DATA: limit aaye to utne hi LATEST messages (max 100).
+    // Bina limit wale purane app versions ko bhi ab max 200 latest milte hain
+    // (pehle poori history jaati thi). Purane ke liye ?before= cursor use karo.
+    const pageSize = limit
+      ? Math.min(parseInt(limit, 10) || 30, 100)
+      : 200;
 
     let q = Message.find(query)
       .sort({ createdAt: -1 }) // newest first (latest messages pehle)
@@ -723,7 +727,7 @@ exports.getMessages = async (req, res) => {
       })
       .lean(); // ⚡ lean = plain objects, bahut tez (no mongoose hydration/toObject)
 
-    if (pageSize) q = q.limit(pageSize);
+    q = q.limit(pageSize);
 
     const messages = await q;
 
@@ -771,7 +775,7 @@ exports.getMessages = async (req, res) => {
           [sender]: senderStatus,
           [receiver]: receiverStatus,
         },
-        hasMore: pageSize ? messages.length === pageSize : false,
+        hasMore: messages.length === pageSize,
       },
       "Messages retrieved successfully",
       200,
@@ -1146,12 +1150,20 @@ exports.getUnreadMessagesCount = async (req, res) => {
   try {
     const { userId } = req.params;
 
-    const count = await Message.countDocuments({
+    const filter = {
       receiver: new mongoose.Types.ObjectId(userId),
       isRead: false,
-    });
+    };
+    const [count, latestUnread] = await Promise.all([
+      Message.countDocuments(filter),
+      // badge tap par sahi chat kholne ke liye sirf latest unread ka sender
+      Message.findOne(filter).sort({ createdAt: -1 }).select("sender").lean(),
+    ]);
 
-    res.status(200).json({ unreadCount: count });
+    res.status(200).json({
+      unreadCount: count,
+      firstUnreadFrom: latestUnread?.sender || null,
+    });
   } catch (error) {
     res.status(500).json({ message: "Error getting unread count", error });
   }

@@ -254,7 +254,10 @@ exports.getGroupDetails = async (req, res) => {
       return res.status(400).json({ message: "Group ID is required." });
     }
 
+    // ⚡ DATA: groupMessages (poori chat history) yahan nahi bhejni —
+    // messages paginated getGroupMessages se aate hain
     const group = await GroupChat.findById(groupId)
+      .select("-groupMessages")
       .populate(
         "creator",
         "fullName profilePicture accountType businessName sadhuName tirthName",
@@ -576,6 +579,7 @@ exports.getUserGotraGroups = async (req, res) => {
       isGotraGroup: true,
       "groupMembers.user": userId,
     })
+      .select("-groupMessages") // ⚡ DATA: list me poori chat history nahi
       .populate(
         "groupMembers.user",
         "firstName lastName fullName profilePicture",
@@ -744,14 +748,14 @@ exports.sendGroupMessage = async (req, res) => {
     const io = getIo();
     if (io) {
       console.log(`Emitting new group message to room group:${groupId}`);
-      // Emit to the group room
-      io.to(`group:${groupId}`).emit("newGroupMessage", messageData);
-      // Also emit individually to ensure delivery
-      group.groupMembers.forEach((member) => {
-        const memberId = member.user._id.toString();
-        io.to(memberId).emit("newGroupMessage", messageData);
-        // console.log(`Emitted message to group member: ${memberId}`);
-      });
+      // ⚡ DATA: group room + har member ka personal room EK hi emit me.
+      // Socket.IO rooms ka union leta hai, to har socket ko message sirf
+      // EK baar milta hai (pehle group room + personal room = 2 baar).
+      const rooms = [
+        `group:${groupId}`,
+        ...group.groupMembers.map((member) => member.user._id.toString()),
+      ];
+      io.to(rooms).emit("newGroupMessage", messageData);
     } else {
       console.error("Socket.io instance not available");
     }

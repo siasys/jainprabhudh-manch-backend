@@ -1854,7 +1854,19 @@ const getAllUsers = asyncHandler(async (req, res) => {
               activeBoosts: 0,
               activityJudge: 0,
             }
-          : { password: 0, __v: 0, _statusOrder: 0 }, // helper field hide (purana)
+          : {
+              password: 0,
+              __v: 0,
+              _statusOrder: 0, // helper field hide (purana)
+              // 🔒 secrets + heavy arrays kabhi list me nahi bhejne
+              token: 0,
+              fcmTokens: 0,
+              verificationCode: 0,
+              resetPasswordCode: 0,
+              tempPhoneChange: 0,
+              activity: 0,
+              likedPosts: 0,
+            },
       },
     ]),
     User.countDocuments(query),
@@ -1996,8 +2008,12 @@ const getUserById = asyncHandler(async (req, res) => {
   // }
 
   // 🔍 Fetch user if not blocked
+  // 🔒 token / fcmTokens / OTP & reset codes kisi ko bhi bhejne ki zaroorat nahi
+  // (pehle kisi bhi logged-in user ko dusre user ka token + OTP dikh jata tha)
   const user = await User.findById(id)
-    .select("-password -__v")
+    .select(
+      "-password -__v -token -fcmTokens -verificationCode -resetPasswordCode -tempPhoneChange",
+    )
     .populate(
       "friends",
       "firstName lastName profilePicture accountType businessName accountTitle sadhuName tirthName",

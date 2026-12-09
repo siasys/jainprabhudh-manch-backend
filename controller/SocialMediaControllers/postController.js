@@ -1622,7 +1622,8 @@ const getPostById = asyncHandler(async (req, res) => {
 // };
 const getAllPosts = async (req, res) => {
   try {
-    const limit = parseInt(req.query.limit) || 10;
+    // ⚡ DATA: max 30 per page (pehle koi cap nahi tha)
+    const limit = Math.min(parseInt(req.query.limit) || 10, 30);
 
     // ✅ ONLY CHANGE: fetch more records so filters ke baad bhi enough mil sake
     const fetchLimit = limit + 20;
@@ -1884,7 +1885,9 @@ const getAllPosts = async (req, res) => {
       }
     }
 
-    while (boostIndex < boostedPosts.length) {
+    // ⚡ DATA: bache hue boosts sirf PEHLE page pe. Pehle har scroll page pe
+    // saare boosted posts dobara append hote the (same posts baar-baar download).
+    while (!cursor && boostIndex < boostedPosts.length) {
       finalFeed.push(boostedPosts[boostIndex]);
       boostIndex++;
     }
@@ -2277,7 +2280,8 @@ const getAllPosts = async (req, res) => {
 // new get all post feed logic
 const getAllVideoPosts = async (req, res) => {
   try {
-    const limit = parseInt(req.query.limit) || 10;
+    // ⚡ DATA: max 30 per page (pehle koi cap nahi tha)
+    const limit = Math.min(parseInt(req.query.limit) || 10, 30);
     const cursor = req.query.cursor;
     const userId = req.query.userId;
 
@@ -2454,7 +2458,9 @@ const getAllVideoPosts = async (req, res) => {
       }
     }
 
-    while (boostIndex < boostedPosts.length) {
+    // ⚡ DATA: bache hue boosts sirf PEHLE page pe. Pehle har scroll page pe
+    // saare boosted posts dobara append hote the (same posts baar-baar download).
+    while (!cursor && boostIndex < boostedPosts.length) {
       finalFeed.push(boostedPosts[boostIndex]);
       boostIndex++;
     }
