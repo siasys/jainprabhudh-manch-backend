@@ -4,6 +4,7 @@ const Notification = require('../../model/SocialMediaModels/notificationModel');
 const User = require('../../model/UserRegistrationModels/userModel');
 const expressAsyncHandler = require('express-async-handler');
 const Block = require('../../model/Block User/Block');
+const { recordSignal, WEIGHTS: SIGNAL } = require('../../utils/interest');
 
 
 const getBlockedUsersList = async (userId) => {
@@ -40,6 +41,9 @@ const followUser = asyncHandler(async (req, res) => {
         $addToSet: { friends: followerId }
     });
 
+    // Recommendation interest: following a creator is a strong signal for their posts.
+    recordSignal(followerId, { creatorId: followingId, weight: SIGNAL.follow });
+
     res.status(201).json({ message: 'User followed successfully', friendship: newFriendship });
 });
 
@@ -68,6 +72,7 @@ const unfollowUser = asyncHandler(async (req, res) => {
     if (!friendship) {
         return res.status(404).json({ message: "Follow relationship not found" });
     }
+    recordSignal(followerId, { creatorId: followingId, weight: SIGNAL.unfollow });
     try {
         // Remove from follower's friends list
         await User.findByIdAndUpdate(followerId, {

@@ -128,6 +128,10 @@ const postSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    // Recommendation counters, updated by POST /posts/views.
+    viewCount: { type: Number, default: 0 },
+    completeCount: { type: Number, default: 0 }, // videos watched to the end
+    skipCount: { type: Number, default: 0 }, // videos skipped within ~3 s
     emoji: {
       type: String,
       default: "",

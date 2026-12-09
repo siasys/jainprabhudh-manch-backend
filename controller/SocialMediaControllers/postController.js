@@ -1,6 +1,7 @@
 const Post = require("../../model/SocialMediaModels/postModel");
 const User = require("../../model/UserRegistrationModels/userModel");
 const UserInterest = require("../../model/SocialMediaModels/UserInterest");
+const { recordSignal, WEIGHTS: SIGNAL } = require("../../utils/interest");
 const asyncHandler = require("express-async-handler");
 const upload = require("../../middlewares/upload");
 const { successResponse, errorResponse } = require("../../utils/apiResponse");
@@ -650,12 +651,12 @@ const createPost = [
       ? JSON.parse(hashtags).map((tag) => tag.toLowerCase())
       : [];
 
-    // ✅ Caption + poll question me likhe #hashtags bhi auto-extract karo
-    //    (\p{L}\p{N} se Hindi/Devanagari hashtags bhi support hote hain)
+    // ✅ Caption + poll question me likhe #hashtags bhi auto-extract karo.
+    //    \p{M} (vowel signs/matras) zaroori hai: iske bina #जैन sirf "ज" ban jata tha.
     const extractHashtags = (str) =>
       (str || "")
         .toLowerCase()
-        .match(/#([\p{L}\p{N}_]+)/gu)
+        .match(/#([\p{L}\p{M}\p{N}_]+)/gu)
         ?.map((t) => t.slice(1)) || [];
 
     const textHashtags = [
@@ -2713,39 +2714,21 @@ const updateWatchTime = asyncHandler(async (req, res) => {
   const post = await Post.findByIdAndUpdate(
     postId,
     { $inc: { watchTime: duration } },
-    { new: true, select: "watchTime hashtags" }, // hashtags bhi chahiye interest update ke liye
+    { new: true, select: "watchTime hashtags user" }, // hashtags + creator: interest update ke liye
   );
 
   if (!post) return res.status(404).json({ error: "Post not found" });
 
-  // ✅ Watch-time se UserInterest score bhi badhao (safe, response same rehta hai)
-  try {
-    const userId = req.body.userId || req.user?.id;
-    if (userId && post.hashtags && post.hashtags.length) {
-      // har ~10 sec watch = +1 interest, max +5 (taaki watch-time signal dominate na kare)
-      const watchWeight = Math.min(Math.round(duration / 10), 5);
-      if (watchWeight > 0) {
-        let interestDoc = await UserInterest.findOne({ user: userId });
-        if (!interestDoc) {
-          interestDoc = new UserInterest({ user: userId, hashtags: [] });
-        }
-        post.hashtags.forEach((tag) => {
-          const lowerTag = String(tag).toLowerCase();
-          const existingTag = interestDoc.hashtags.find(
-            (h) => h.name === lowerTag,
-          );
-          if (existingTag) {
-            existingTag.score += watchWeight;
-          } else {
-            interestDoc.hashtags.push({ name: lowerTag, score: watchWeight });
-          }
-        });
-        await interestDoc.save();
-      }
-    }
-  } catch (e) {
-    // interest update fail ho to bhi watch-time response break nahi hona chahiye
-    console.error("watchTime interest update failed:", e.message);
+  // Older app versions report watch time here every ~10 s (newer ones use
+  // POST /posts/views). Every ~10 s watched = +1 interest, max +2 per report.
+  const userId = req.user?._id || req.body.userId;
+  const watchWeight = Math.min(Math.round(duration / 10), 2);
+  if (userId && watchWeight > 0) {
+    recordSignal(userId, {
+      hashtags: post.hashtags,
+      creatorId: post.user,
+      weight: watchWeight,
+    });
   }
 
   return res.status(200).json({ success: true, watchTime: post.watchTime });
@@ -2788,27 +2771,6 @@ const toggleLike = [
           { $pull: { "activity.likes": { postId: postId } } },
         ),
 
-        // ✅ UserInterest score DECREASE on unlike (logic same)
-        (async () => {
-          if (post.hashtags && post.hashtags.length) {
-            let interestDoc = await UserInterest.findOne({ user: userId });
-            if (interestDoc) {
-              post.hashtags.forEach((tag) => {
-                const lowerTag = tag.toLowerCase();
-                const existingTag = interestDoc.hashtags.find(
-                  (h) => h.name === lowerTag,
-                );
-                if (existingTag) {
-                  // ✅ Score minus karo, 0 se neeche nahi jayega
-                  existingTag.score = Math.max(0, existingTag.score - 1);
-                }
-                // Unlike pe naya tag add nahi karte
-              });
-              await interestDoc.save();
-            }
-          }
-        })(),
-
         Notification.findOneAndDelete({
           senderId: userId,
           receiverId: post.user._id,
@@ -2816,9 +2778,21 @@ const toggleLike = [
           postId: postId,
         }),
       ]);
+      // Interest: unlike lowers the post's hashtags, topics and creator.
+      recordSignal(userId, {
+        hashtags: post.hashtags,
+        creatorId: post.user?._id,
+        weight: SIGNAL.unlike,
+      });
     } else {
       // ---- Like ----
       post.likes.push(userId);
+      // Interest: like raises the post's hashtags, topics and creator.
+      recordSignal(userId, {
+        hashtags: post.hashtags,
+        creatorId: post.user?._id,
+        weight: SIGNAL.like,
+      });
 
       // ⚡ PERF: teeno kaam parallel
       await Promise.all([
@@ -2828,27 +2802,6 @@ const toggleLike = [
           { _id: userId, "activity.likes.postId": { $ne: postId } },
           { $push: { "activity.likes": { postId, createdAt: new Date() } } },
         ),
-
-        // UserInterest score increase (logic same)
-        (async () => {
-          if (post.hashtags && post.hashtags.length) {
-            let interestDoc = await UserInterest.findOne({ user: userId });
-            if (!interestDoc) {
-              interestDoc = new UserInterest({ user: userId, hashtags: [] });
-            }
-            post.hashtags.forEach((tag) => {
-              const existingTag = interestDoc.hashtags.find(
-                (h) => h.name === tag,
-              );
-              if (existingTag) {
-                existingTag.score += 1;
-              } else {
-                interestDoc.hashtags.push({ name: tag, score: 1 });
-              }
-            });
-            await interestDoc.save();
-          }
-        })(),
 
         // Notification create + socket (logic same)
         (async () => {
@@ -2919,6 +2872,13 @@ const toggleSavePost = asyncHandler(async (req, res) => {
   }
 
   await user.save();
+
+  // Interest: saving is a strong "I like this"; unsaving takes it back.
+  recordSignal(userId, {
+    hashtags: postExists.hashtags,
+    creatorId: postExists.user,
+    weight: alreadySaved ? SIGNAL.unsave : SIGNAL.save,
+  });
 
   res.json({
     success: true,
@@ -3105,6 +3065,13 @@ const sharePost = asyncHandler(async (req, res) => {
   post.shareCount = (post.shareCount || 0) + 1;
   await post.save();
 
+  // Interest: sharing is the strongest signal.
+  recordSignal(userId, {
+    hashtags: post.hashtags,
+    creatorId: post.user,
+    weight: SIGNAL.share,
+  });
+
   res.json({
     message: "Post shared successfully",
     shareCount: post.shareCount,
@@ -3212,6 +3179,13 @@ const addComment = async (req, res) => {
 
     post.comments.push(comment);
     await post.save();
+
+    // Interest: commenting raises the post's hashtags, topics and creator.
+    recordSignal(user._id, {
+      hashtags: post.hashtags,
+      creatorId: post.user,
+      weight: SIGNAL.comment,
+    });
 
     // 🔥 Yeh line naya comment nikal legi
     const newComment = post.comments[post.comments.length - 1];
