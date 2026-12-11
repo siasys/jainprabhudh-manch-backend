@@ -2,6 +2,7 @@ const express = require('express');
 const { 
     followUser, 
     unfollowUser, 
+    removeFollower,
     getFollowers, 
     getFollowing, 
     checkFollowStatus, 
@@ -32,7 +33,8 @@ const followActionLimiter = rateLimit({
 router.post('/follow', followActionLimiter, followUser);
 // Unfollow a user
 router.post('/unfollow', followActionLimiter, unfollowUser);
-router.post('/reject', rejectFollowRequest);
+router.post('/remove-follower', followActionLimiter, removeFollower);
+router.post('/reject', followActionLimiter, rejectFollowRequest);
 
 // Get all followers of a user
 router.get('/followers/:userId', getFollowers);
@@ -45,6 +47,6 @@ router.get('/status/:followerId/:followingId', getFollowStatus);
 // Check follow status
 router.post('/follow-status', checkFollowStatus);
 // Accept a follow request
-router.patch('/accept', acceptFollowRequest);
+router.patch('/accept', followActionLimiter, acceptFollowRequest);
 
 module.exports = router;

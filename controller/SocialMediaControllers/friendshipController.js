@@ -1,8 +1,8 @@
 const Friendship = require('../../model/SocialMediaModels/friendshipModel');
 const asyncHandler = require('express-async-handler');
+const { isObjectIdOrHexString } = require('mongoose');
 const Notification = require('../../model/SocialMediaModels/notificationModel');
 const User = require('../../model/UserRegistrationModels/userModel');
-const expressAsyncHandler = require('express-async-handler');
 const Block = require('../../model/Block User/Block');
 const { recordSignal, WEIGHTS: SIGNAL } = require('../../utils/interest');
 
@@ -19,36 +19,52 @@ const getBlockedUsersList = async (userId) => {
   );
 };
 
-// Follow a user (Modified with User Model Friends Array)
+const actingAccountId = req => String(req.sangh?._id || req.user._id);
+
+const matchesAccount = (id, owner) =>
+    isObjectIdOrHexString(id) && String(id).toLowerCase() === owner;
+
+const isOtherAccount = (id, owner) =>
+    isObjectIdOrHexString(id) && !matchesAccount(id, owner);
+
+const addFriends = (follower, following) => Promise.all([
+    User.updateOne({ _id: follower }, { $addToSet: { friends: following } }),
+    User.updateOne({ _id: following }, { $addToSet: { friends: follower } }),
+]);
+
 const followUser = asyncHandler(async (req, res) => {
-    const { followerId, followingId, followStatus } = req.body;
-    // Check if the friendship already exists
-    const existingFriendship = await Friendship.findOne({ follower: followerId, following: followingId });
-    if (existingFriendship) {
+    const { followerId, followingId } = req.body || {};
+    const owner = actingAccountId(req);
+    if (followerId != null && !matchesAccount(followerId, owner)) {
+        return res.status(403).json({ message: 'You can only follow from your own account' });
+    }
+    if (!isOtherAccount(followingId, owner)) {
+        return res.status(400).json({ message: 'Invalid user to follow' });
+    }
+
+    const target = await User.findById(followingId).select('privacy').lean();
+    if (!target) {
+        return res.status(404).json({ message: 'User not found' });
+    }
+    const direction = { follower: owner, following: followingId };
+    if (await Friendship.exists(direction)) {
         return res.status(400).json({ message: 'Already following this user' });
     }
-    // Create new friendship
-    const newFriendship = await Friendship.create({
-        follower: followerId,
-        following: followingId,
-       followStatus: followStatus || 'following'
-    });
-    // Add following user to follower's friends list
-    await User.findByIdAndUpdate(followerId, {
-        $addToSet: { friends: followingId } // Prevents duplicate entries
-    });
-    await User.findByIdAndUpdate(followingId, {
-        $addToSet: { friends: followerId }
-    });
 
-    // Recommendation interest: following a creator is a strong signal for their posts.
-    recordSignal(followerId, { creatorId: followingId, weight: SIGNAL.follow });
-
-    res.status(201).json({ message: 'User followed successfully', friendship: newFriendship });
+    const followStatus = target.privacy === 'private' ? 'pending' : 'following';
+    const friendship = await Friendship.create({ ...direction, followStatus });
+    if (followStatus === 'following') {
+        await addFriends(owner, followingId);
+        recordSignal(owner, { creatorId: followingId, weight: SIGNAL.follow });
+    }
+    res.status(201).json({ message: 'User followed successfully', friendship });
 });
 
 const getFollowRequests = asyncHandler(async (req, res) => {
-    const { userId } = req.params;
+    if (!matchesAccount(req.params.userId, actingAccountId(req))) {
+        return res.status(403).json({ message: 'You can only view your own follow requests' });
+    }
+    const userId = actingAccountId(req);
     const requests = await Friendship.find({ following: userId, followStatus: 'following' })
         .populate('follower', 'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName');
     res.json({ success: true, requests });
@@ -64,47 +80,72 @@ const getFollowStatus = asyncHandler(async (req, res) => {
     res.json({ followStatus: friendship.followStatus });
 });
 
-// Unfollow a user
+const deleteFollow = async (follower, following, followStatus) => {
+    const direction = { follower, following };
+    const { deletedCount } = await Friendship.deleteMany(
+        followStatus ? { ...direction, followStatus } : direction
+    );
+
+    // Keep shared friend entries and the reciprocal follow if the other edge remains.
+    const [remaining, reverse] = await Promise.all([
+        Friendship.exists({ ...direction, followStatus: { $ne: 'unfollow' } }),
+        Friendship.exists({
+            follower: following,
+            following: follower,
+            followStatus: { $ne: 'unfollow' },
+        }),
+    ]);
+    if (!remaining && !reverse) {
+        await Promise.all([
+            User.updateOne({ _id: follower }, { $pull: { friends: following } }),
+            User.updateOne({ _id: following }, { $pull: { friends: follower } }),
+        ]);
+    }
+    if (!remaining) {
+        const result = await Notification.deleteMany({
+            senderId: follower,
+            receiverId: following,
+            type: 'follow',
+        });
+        return { removed: deletedCount > 0, notificationDeleted: result.deletedCount > 0 };
+    }
+    return { removed: deletedCount > 0, notificationDeleted: false };
+};
+
 const unfollowUser = asyncHandler(async (req, res) => {
-    const { followerId, followingId } = req.body;
-    console.log("Unfollow Request Received:", followerId, followingId);
-    const friendship = await Friendship.findOneAndDelete({ follower: followerId, following: followingId });
-    if (!friendship) {
-        return res.status(404).json({ message: "Follow relationship not found" });
+    const { followerId, followingId } = req.body || {};
+    const owner = actingAccountId(req);
+    if (followerId != null && !matchesAccount(followerId, owner)) {
+        return res.status(403).json({ message: 'You can only unfollow from your own account' });
     }
-    recordSignal(followerId, { creatorId: followingId, weight: SIGNAL.unfollow });
-    try {
-        // Remove from follower's friends list
-        await User.findByIdAndUpdate(followerId, {
-            $pull: { friends: followingId }
-        });
-        // Optionally, remove from following user's friends list
-        await User.findByIdAndUpdate(followingId, {
-            $pull: { friends: followerId }
-        });
-        // Follow notification delete
-        const notificationToDelete = await Notification.findOne({
-            senderId: followerId,
-            receiverId: followingId,
-            type: "follow",
-        });
-        if (notificationToDelete) {
-            await Notification.deleteOne({ _id: notificationToDelete._id });
-            return res.status(200).json({
-                message: "User unfollowed successfully, follow notification removed",
-                followStatus: "unfollow",
-                notificationDeleted: true,
-            });
-        } else {
-            return res.status(200).json({
-                message: "User unfollowed successfully, but no follow notification found",
-                followStatus: "unfollow",
-            });
-        }
-    } catch (error) {
-        console.error("Error deleting notification or updating friends list:", error);
-        return res.status(500).json({ message: "Error deleting notification or updating friends list" });
+    if (!isOtherAccount(followingId, owner)) {
+        return res.status(400).json({ message: 'Invalid user to unfollow' });
     }
+
+    const { removed, notificationDeleted } = await deleteFollow(owner, followingId);
+    if (!removed) {
+        return res.status(404).json({ message: 'Follow relationship not found' });
+    }
+    recordSignal(owner, { creatorId: followingId, weight: SIGNAL.unfollow });
+    res.json({
+        message: 'User unfollowed successfully',
+        followStatus: 'unfollow',
+        notificationDeleted,
+    });
+});
+
+const removeFollower = asyncHandler(async (req, res) => {
+    const { followerId } = req.body || {};
+    const owner = actingAccountId(req);
+    if (!isOtherAccount(followerId, owner)) {
+        return res.status(400).json({ message: 'Invalid follower' });
+    }
+
+    const { removed } = await deleteFollow(followerId, owner, 'following');
+    if (!removed) {
+        return res.status(404).json({ message: 'Follow relationship not found' });
+    }
+    res.json({ success: true, message: 'Follower removed' });
 });
 
 const getFollowers = asyncHandler(async (req, res) => {
@@ -228,56 +269,45 @@ const checkFollowStatus = asyncHandler(async (req, res) => {
     return res.status(200).json({ status: 'not-following' });
 });
 
-// Accept a follow request
-const acceptFollowRequest = asyncHandler(async (req, res) => {
-    const { followerId, followingId } = req.body;
+const respondToFollowRequest = accept => asyncHandler(async (req, res) => {
+    const { followerId, followingId } = req.body || {};
+    const owner = actingAccountId(req);
+    if (followingId != null && !matchesAccount(followingId, owner)) {
+        return res.status(403).json({ message: 'You can only respond to your own follow requests' });
+    }
+    if (!isOtherAccount(followerId, owner)) {
+        return res.status(400).json({ message: 'Invalid follower' });
+    }
 
-    const updatedFriendship = await Friendship.findOneAndUpdate(
-        { follower: followerId, following: followingId, followStatus: 'pending' },
+    if (!accept) {
+        const { removed } = await deleteFollow(followerId, owner, 'pending');
+        if (!removed) {
+            return res.status(404).json({ message: 'No pending follow request found' });
+        }
+        return res.json({ success: true, message: 'Follow request rejected' });
+    }
+
+    const friendship = await Friendship.findOneAndUpdate(
+        { follower: followerId, following: owner, followStatus: 'pending' },
         { followStatus: 'following' },
-        { new: true }
+        { new: true },
     );
-    if (!updatedFriendship) {
+    if (!friendship) {
         return res.status(404).json({ message: 'Follow request not found or already accepted' });
     }
-    await User.findByIdAndUpdate(followerId, {
-        $addToSet: { friends: followingId }
-    });
-    await User.findByIdAndUpdate(followingId, {
-        $addToSet: { friends: followerId }
-    });
-    res.status(200).json({ message: 'Follow request accepted', friendship: updatedFriendship });
+    await addFriends(followerId, owner);
+    recordSignal(followerId, { creatorId: owner, weight: SIGNAL.follow });
+    res.json({ success: true, message: 'Follow request accepted', friendship });
 });
-const rejectFollowRequest = expressAsyncHandler(async (req, res) => {
-  const { followerId, followingId } = req.body;
 
-  // Find the existing request with 'pending' status
-  const existingRequest = await Friendship.findOne({
-    follower: followerId,
-    following: followingId,
-    followStatus: 'pending',
-  });
+const acceptFollowRequest = respondToFollowRequest(true);
+const rejectFollowRequest = respondToFollowRequest(false);
 
-  if (!existingRequest) {
-    return res.status(404).json({
-      success: false,
-      message: 'No pending follow request found.',
-    });
-  }
-
-  // Convert followStatus to 'following'
-  existingRequest.followStatus = 'following';
-  await existingRequest.save();
-
-  res.status(200).json({
-    success: true,
-    message: 'Follow request rejected, now marked as following.',
-  });
-});
 module.exports = {
     followUser,
     getFollowRequests,
     unfollowUser,
+    removeFollower,
     getFollowers,
     getFollowing,
     checkFollowStatus,
