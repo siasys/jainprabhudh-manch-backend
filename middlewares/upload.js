@@ -1,6 +1,7 @@
 const multer = require("multer");
 const multerS3 = require("multer-s3");
 const { s3Client, PutObjectCommand } = require("../config/s3Config");
+const { queueVideoShrink } = require("../utils/videoShrink");
 const path = require("path");
 const sharp = require("sharp");
 const ffmpeg = require("fluent-ffmpeg");
@@ -426,6 +427,12 @@ const uploadToS3 = async (req, res, next) => {
           console.warn("⚠️ Thumbnail upload skipped:", thumbErr.message);
           // thumbnail fail ho toh post create hoti rahegi — koi dikkat nahi
         }
+      }
+
+      // Post videos: a background job makes a smaller 720p copy and points
+      // the post at it (utils/videoShrink.js). The upload doesn't wait for it.
+      if (file.fieldname === "video" && file.mimetype?.startsWith("video/")) {
+        queueVideoShrink(file.buffer, { location: file.location, key });
       }
 
       delete file.buffer;

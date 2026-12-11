@@ -41,6 +41,39 @@ exports.sendNotification = async (req, res) => {
   }
 };
 
+// ⚡ DATA: badge ke liye sirf unread COUNT (poori list download karne ki zaroorat nahi)
+exports.getUnreadNotificationCount = async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(String(userId))) {
+      return res.status(400).json({ success: false, message: "Invalid userId" });
+    }
+
+    const blockRelations = await Block.find({
+      $or: [{ blocker: userId }, { blocked: userId }],
+    })
+      .select("blocker blocked")
+      .lean();
+
+    const blockedUsers = blockRelations.map((rel) =>
+      rel.blocker.toString() === userId.toString() ? rel.blocked : rel.blocker,
+    );
+
+    const unreadCount = await Notification.countDocuments({
+      receiverId: userId,
+      isRead: false,
+      senderId: { $nin: blockedUsers },
+    });
+
+    res.status(200).json({ success: true, unreadCount });
+  } catch (error) {
+    console.error("Error counting notifications:", error);
+    res
+      .status(500)
+      .json({ success: false, message: "Failed to count notifications" });
+  }
+};
+
 exports.getNotifications = async (req, res) => {
   try {
     const { userId } = req.params;
@@ -55,8 +88,18 @@ exports.getNotifications = async (req, res) => {
         : rel.blocker.toString(),
     );
 
-    let notifications = await Notification.find({ receiverId: userId })
+    // ⚡ DATA: pehle saari notifications (poori history) har call me jaati thi.
+    // Ab newest-first pages: ?limit= (default/max 100) & ?skip=
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 100);
+    const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
+
+    let notifications = await Notification.find({
+      receiverId: userId,
+      senderId: { $nin: blockedUsers },
+    })
       .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
       .populate({
         path: "senderId",
         select:
@@ -188,6 +231,7 @@ exports.getNotifications = async (req, res) => {
     res.status(200).json({
       success: true,
       count: notifications.length,
+      hasMore: notifications.length === limit,
       notifications,
     });
   } catch (error) {

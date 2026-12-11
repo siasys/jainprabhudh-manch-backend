@@ -30,6 +30,11 @@ const {
   getCollabPostsByUser,
   getMyScheduledPosts,
 } = require("../../controller/SocialMediaControllers/postController");
+const {
+  getRecommendedVideos,
+  getRecommendedFeed,
+  postViews,
+} = require("../../controller/SocialMediaControllers/recommendationController");
 const { authMiddleware } = require('../../middlewares/authMiddlewares');
 const rateLimit = require('express-rate-limit');
 
@@ -40,6 +45,12 @@ router.get("/:postId", getPostById);
 // router.get("/public/:postId", getPostById);
 // Apply authentication middleware to all routes
 router.use(authMiddleware);
+
+// Recommendation feed (new app versions). The old GET /videos and GET / stay
+// unchanged for app versions already installed.
+router.post("/videos/recommended", getRecommendedVideos);
+router.post("/feed/recommended", getRecommendedFeed);
+router.post("/views", postViews);
 // Rate limiting for post creation
 const postCreationLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
