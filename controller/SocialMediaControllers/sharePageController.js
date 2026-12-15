@@ -144,6 +144,21 @@ const buildTags = (m, fallbackUrl) => {
   return tags.join("\n    ");
 };
 
+// ✅ WhatsApp card me title 2 line dikhata hai, description sirf 1 line (kat jaata hai).
+// Isliye caption ko title me daalte hain (Instagram jaisa) aur "Reel by X • Jaintva" neeche.
+// Sirf is page ke liye — getShareMeta ka response nahi badla.
+const GENERIC_DESC = [
+  "See this post on Jaintva.",
+  "Jaintva — the social platform for the Jain community.",
+];
+const toCardMeta = (meta) => {
+  const caption = String(meta.description || "").trim();
+  if (!caption || GENERIC_DESC.includes(caption)) return meta; // caption nahi → jaisa tha
+  const short =
+    caption.length > 110 ? `${caption.slice(0, 107).trim()}…` : caption;
+  return { ...meta, title: short, description: meta.title || "Jaintva" };
+};
+
 const injectMeta = (html, meta, pageUrl) => {
   // index.html ke default description / og / twitter tags hata ke post ke tags
   let out = html.replace(
@@ -196,7 +211,7 @@ const getSharePage = async (req, res) => {
   // Meta na mile to default tags wala page (site phir bhi chalegi)
   if (!meta) return res.status(200).send(html);
 
-  return res.status(200).send(injectMeta(html, meta, pageUrl));
+  return res.status(200).send(injectMeta(html, toCardMeta(meta), pageUrl));
 };
 
 module.exports = { getSharePage };
