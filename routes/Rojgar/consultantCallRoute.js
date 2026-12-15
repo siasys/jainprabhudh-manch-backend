@@ -102,6 +102,10 @@ router.get(
       hostIce: room.hostIce,
       guestIce: room.guestIce,
       startedAt: room.startedAt,
+      // NEW: rejoin — naya connection round + kisne call chhodi
+      round: room.round || 0,
+      hostLeft: !!room.hostLeft,
+      guestLeft: !!room.guestLeft,
       endedAt:
         room.endedAt || (+room.expiresAt <= Date.now() ? new Date() : null),
     });
@@ -123,6 +127,10 @@ router.post(
       return res.status(400).json({ message: "Invalid signal" });
     let update,
       filter = { ...member(req), ...active() };
+    // NEW: purane round ka signal naye connection me na mile (rejoin ke baad)
+    const round = Number(req.body.round);
+    if (Number.isInteger(round))
+      filter.round = round === 0 ? { $in: [0, null] } : round;
     if (
       kind === "offer" &&
       host &&
@@ -215,6 +223,58 @@ router.post(
       minutes: updated.minutes,
       extendedMinutes: updated.extendedMinutes,
     });
+  }),
+);
+// NEW: Rejoin (Google Meet jaisa). Call time ke andar hi.
+// Leave = galti se call kaati — room band nahi hota, dusra wait karta hai.
+// Rejoin = dobara judna (internet wapas aane par bhi). Dono par naya connection round banta hai.
+const sideOf = (room, req) =>
+  String(room.host) === req.callUser ? "host" : "guest";
+const freshRound = (side, left) => ({
+  $set: { [`${side}Left`]: left, hostIce: [], guestIce: [] },
+  $unset: { offer: 1, answer: 1 },
+  $inc: { round: 1 },
+});
+const liveRoom = (req) =>
+  Call.findOne({ ...member(req), ...active(), startedAt: { $ne: null } });
+router.post(
+  "/:id/leave",
+  valid,
+  wrap(async (req, res) => {
+    const room = await liveRoom(req);
+    if (!room) return res.status(409).json({ message: "Call is not live" });
+    const updated = await Call.findOneAndUpdate(
+      { _id: room._id, endedAt: null },
+      freshRound(sideOf(room, req), true),
+      { new: true },
+    );
+    if (!updated)
+      return res.status(409).json({ message: "This call has ended" });
+    res.json({ ok: true, round: updated.round });
+  }),
+);
+router.post(
+  "/:id/rejoin",
+  valid,
+  wrap(async (req, res) => {
+    const room = await liveRoom(req);
+    if (!room) return res.status(409).json({ message: "This call has ended" });
+    // call ka time poora — rejoin nahi, call band (timeline me chali jati hai)
+    if (Date.now() >= +room.startedAt + room.minutes * 60000) {
+      await Call.updateOne(
+        { _id: room._id, endedAt: null },
+        { $set: { endedAt: new Date() } },
+      );
+      return res.status(409).json({ message: "Call time is over" });
+    }
+    const updated = await Call.findOneAndUpdate(
+      { _id: room._id, endedAt: null },
+      freshRound(sideOf(room, req), false),
+      { new: true },
+    );
+    if (!updated)
+      return res.status(409).json({ message: "This call has ended" });
+    res.json({ ok: true, round: updated.round });
   }),
 );
 router.post(

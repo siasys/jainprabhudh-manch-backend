@@ -13,6 +13,10 @@ const schema = new mongoose.Schema(
     endedAt: Date,
     // NEW: call extension (customer ne kitne minute badhaye)
     extendedMinutes: { type: Number, default: 0 },
+    // NEW: Rejoin (Google Meet jaisa) — call beech me kate to dobara judna
+    round: { type: Number, default: 0 }, // har rejoin par naya connection (offer/answer) round
+    hostLeft: { type: Boolean, default: false },
+    guestLeft: { type: Boolean, default: false },
     expiresAt: { type: Date, required: true, expires: 0 },
   },
   { timestamps: true },
