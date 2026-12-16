@@ -301,7 +301,7 @@ const getShareMeta = asyncHandler(async (req, res) => {
 //  3. Phir popular posts: pichle 30 din, score = likes + comments×2 + shares×3,
 //     top 100 me se random (list 10 min cache me rehti hai)
 //  4. Login wale ke liye popular khatam → nayi posts (latest)
-//  5. Guest ko max 12 posts, phir loginRequired
+//  5. Guest ko bhi login wale jitni (150) posts — scroll par login popup nahi (web)
 //  6. Sirf public: private / band account / hidden / scheduled nahi
 // ─────────────────────────────────────────────
 const MORE_PAGE_SIZE = 10;
@@ -511,11 +511,12 @@ const getMorePosts = asyncHandler(async (req, res) => {
   const shownCount = exclude.size;
   exclude.add(postId.toString());
 
-  const maxTotal = isLoggedIn ? MORE_MAX_TOTAL : MORE_GUEST_LIMIT;
+  // ✅ CHANGE: guest ki 12 wali hadd hata di — dono ke liye MORE_MAX_TOTAL
+  const maxTotal = MORE_MAX_TOTAL;
   if (shownCount >= maxTotal) {
     return res.status(200).json({
       success: true,
-      data: { posts: [], hasMore: false, loginRequired: !isLoggedIn },
+      data: { posts: [], hasMore: false, loginRequired: false },
     });
   }
   const pageSize = Math.min(limit, maxTotal - shownCount);
@@ -557,8 +558,8 @@ const getMorePosts = asyncHandler(async (req, res) => {
   const pool = await getPopularPool(reel);
   pushIds(shuffle(pool));
 
-  // 3) Login wale ke liye popular khatam → latest posts
-  if (isLoggedIn && candidates.length < want) {
+  // 3) Popular khatam → latest posts (✅ ab guest ke liye bhi, taaki scroll na ruke)
+  if (candidates.length < want) {
     const recent = await Post.find({
       _id: { $nin: notIn() },
       ...moreTypeMatch(reel),
@@ -581,7 +582,7 @@ const getMorePosts = asyncHandler(async (req, res) => {
     data: {
       posts,
       hasMore: posts.length > 0 && posts.length >= pageSize && total < maxTotal,
-      loginRequired: !isLoggedIn && total >= MORE_GUEST_LIMIT,
+      loginRequired: false, // ✅ scroll par login nahi maangte
     },
   });
 });
