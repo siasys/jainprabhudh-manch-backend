@@ -158,7 +158,7 @@ exports.createMessage = async (req, res) => {
             .select("name sanghName sanghImage officeBearers")
             .lean()
         : User.findById(sender)
-            .select("firstName lastName profilePicture blockedUsers")
+            .select("firstName lastName profilePicture blockedUsers username jainAadharStatus")
             .lean(),
       receiverType === "sangh"
         ? HierarchicalSangh.findById(receiver).select("_id").lean()
@@ -718,8 +718,8 @@ exports.getMessages = async (req, res) => {
 
     let q = Message.find(query)
       .sort({ createdAt: -1 }) // newest first (latest messages pehle)
-      .populate("sender", "firstName lastName fullName profilePicture")
-      .populate("receiver", "firstName lastName fullName profilePicture")
+      .populate("sender", "firstName lastName fullName profilePicture username jainAadharStatus")
+      .populate("receiver", "firstName lastName fullName profilePicture username jainAadharStatus")
       .populate({
         path: "replyTo",
         select: "message sender attachments",
@@ -797,11 +797,11 @@ exports.getAllMessages = async (req, res) => {
         })
           .populate(
             "sender",
-            "firstName lastName profilePicture accountType businessName sadhuName tirthName",
+            "firstName lastName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
           )
           .populate(
             "receiver",
-            "firstName lastName profilePicture accountType businessName sadhuName tirthName",
+            "firstName lastName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
           )
           .sort({ createdAt: -1 })
           .lean();
@@ -888,7 +888,7 @@ exports.getConversation = async (req, res) => {
     });
     const users = await User.find({ _id: { $in: [...userIds] } })
       .select(
-        "fullName profilePicture accountType businessName sadhuName tirthName",
+        "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .lean();
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));
@@ -925,7 +925,7 @@ exports.getConversations = async (req, res) => {
         return await Conversation.find({
           participants: userId,
         })
-          .populate("participants", "fullName profilePicture")
+          .populate("participants", "fullName profilePicture username jainAadharStatus")
           .populate({
             path: "lastMessage",
             select: "text createdAt sender", // or other required fields
@@ -949,8 +949,8 @@ exports.getMessageById = async (req, res) => {
     const { messageId } = req.params;
     // Find message by ID
     const message = await Message.findById(messageId)
-      .populate("sender", "firstName lastName profilePicture")
-      .populate("receiver", "firstName lastName profilePicture");
+      .populate("sender", "firstName lastName profilePicture username jainAadharStatus")
+      .populate("receiver", "firstName lastName profilePicture username jainAadharStatus");
     if (!message) {
       return res.status(404).json({ message: "Message not found" });
     }

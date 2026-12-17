@@ -37,7 +37,9 @@ const {
   trackScreenTime,
   getWeeklyScreenTime,
   getScreenTimeSummary,
+  checkUsernameAvailable,
 } = require("../../controller/UserRegistrationControllers/userController");
+const { optionalAuth } = require("../../middlewares/optionalAuth");
 const {
   authMiddleware,
   checkAccess,
@@ -112,6 +114,20 @@ router.post("/verify-reset-password", verifyResetPassword);
 router.post("/request-password-reset", requestPasswordReset);
 router.post("/reset-password", resetPassword);
 router.post("/login", loginUser);
+
+// ✅ NEW (2.2.0, item 38): username check — works with or without a token
+// (signup screens have no token yet). Must stay above "/:id".
+const usernameCheckLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  message: { success: false, message: "Too many checks. Please wait a moment." },
+});
+router.get(
+  "/username-available",
+  usernameCheckLimiter,
+  optionalAuth,
+  checkUsernameAvailable,
+);
 
 // backend route
 

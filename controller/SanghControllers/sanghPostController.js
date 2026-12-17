@@ -60,7 +60,7 @@ const createSanghPost = asyncHandler(async (req, res) => {
     // Populate for response
     const populatedPost = await SanghPost.findById(post._id)
       .populate('sanghId', 'name level location')
-      .populate('postedByUserId', 'firstName lastName fullName profilePicture');
+      .populate('postedByUserId', 'firstName lastName fullName profilePicture username jainAadharStatus');
 
     // Invalidate cache
     await invalidateCache(`sanghPosts:page:1:limit:10`);
@@ -96,8 +96,8 @@ const getSanghPosts = asyncHandler(async (req, res) => {
     // Get posts with pagination
     const posts = await SanghPost.find(query)
     .populate('sanghId', 'name level location')
-    .populate('postedByUserId', 'firstName lastName fullName profilePicture')
-    .populate('comments.user', 'firstName lastName fullName profilePicture')
+    .populate('postedByUserId', 'firstName lastName fullName profilePicture username jainAadharStatus')
+    .populate('comments.user', 'firstName lastName fullName profilePicture username jainAadharStatus')
     .sort('-createdAt')
     .limit(limit);
     
@@ -143,7 +143,7 @@ const getAllSanghPosts = async (req, res) => {
   const result = await getOrSetCache(cacheKey, async () => {
     const posts = await SanghPost.find(filter)
       .populate('sanghId', 'name level location')
-      .populate('postedByUserId', 'firstName lastName fullName profilePicture')
+      .populate('postedByUserId', 'firstName lastName fullName profilePicture username jainAadharStatus')
       .sort('-createdAt')
       .skip(skip)
       .limit(limit)
@@ -221,7 +221,7 @@ const commentOnSanghPost = asyncHandler(async (req, res) => {
     await invalidateCache(`sanghPostComments:${postId}`);
     // Populate user details in the comment
     const populatedPost = await SanghPost.findById(postId)
-      .populate('comments.user', 'firstName lastName fullName profilePicture');
+      .populate('comments.user', 'firstName lastName fullName profilePicture username jainAadharStatus');
       const populatedComment = populatedPost.comments[populatedPost.comments.length - 1];     
     return successResponse(res, populatedComment, 'Comment added successfully');
   } catch (error) {
@@ -261,8 +261,8 @@ const replyToComment = asyncHandler(async (req, res) => {
 
     // Populate reply with user details
     const updatedPost = await SanghPost.findById(postId)
-      .populate("comments.user", "firstName lastName fullName profilePicture")
-      .populate("comments.replies.user", "firstName lastName fullName profilePicture");
+      .populate("comments.user", "firstName lastName fullName profilePicture username jainAadharStatus")
+      .populate("comments.replies.user", "firstName lastName fullName profilePicture username jainAadharStatus");
       await invalidateCache(`sanghPost:${postId}`);
       await invalidateCache(`sanghPostComments:${postId}`);
     const updatedComment = updatedPost.comments.id(commentId);
@@ -375,7 +375,7 @@ const updateSanghPost = asyncHandler(async (req, res) => {
 
     const updatedPost = await SanghPost.findById(postId)
       .populate('sanghId', 'name level location')
-      .populate('postedByUserId', 'firstName lastName fullName profilePicture');
+      .populate('postedByUserId', 'firstName lastName fullName profilePicture username jainAadharStatus');
       await invalidateCache(`sanghPosts:page:1:limit:10`);
       await invalidateCache(`sanghPost:${postId}`);
 await invalidatePattern(`sanghPosts:${post.sanghId}:*`);

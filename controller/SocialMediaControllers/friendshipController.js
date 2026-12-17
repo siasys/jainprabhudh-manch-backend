@@ -50,7 +50,7 @@ const followUser = asyncHandler(async (req, res) => {
 const getFollowRequests = asyncHandler(async (req, res) => {
     const { userId } = req.params;
     const requests = await Friendship.find({ following: userId, followStatus: 'following' })
-        .populate('follower', 'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName');
+        .populate('follower', 'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus');
     res.json({ success: true, requests });
 });
 
@@ -117,7 +117,7 @@ const getFollowers = asyncHandler(async (req, res) => {
     const followers = await Friendship.find({ following: userId })
       .populate(
         'follower',
-        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName'
+        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus'
       );
 
     // ⭐ Filter users who are blocked OR who blocked you
@@ -137,6 +137,8 @@ const getFollowers = asyncHandler(async (req, res) => {
           lastName: follower.lastName,
           fullName: follower.fullName,
           profilePicture: follower.profilePicture,
+          username: follower.username,
+          jainAadharStatus: follower.jainAadharStatus,
           followStatus: f.followStatus,
           accountType: follower.accountType,
           businessName: follower.businessName,
@@ -172,7 +174,7 @@ const getFollowing = asyncHandler(async (req, res) => {
     const following = await Friendship.find({ follower: userId })
       .populate(
         'following',
-        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName'
+        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus'
       );
 
     const validFollowing = following.filter(f => f.following);
@@ -193,6 +195,8 @@ const getFollowing = asyncHandler(async (req, res) => {
           lastName: user.lastName,
           fullName: user.fullName,
           profilePicture: user.profilePicture,
+          username: user.username,
+          jainAadharStatus: user.jainAadharStatus,
           followStatus: f.followStatus,
           accountType: user.accountType,
           businessName: user.businessName,

@@ -1,5 +1,6 @@
 const User = require("../model/UserRegistrationModels/userModel");
 const jwt = require("jsonwebtoken");
+const { visibilityContext } = require("../utils/visibility");
 const asyncHandler = require("express-async-handler");
 const dotenv = require("dotenv").config();
 const Sadhu = require("../model/SadhuModels/sadhuModel");
@@ -113,7 +114,8 @@ const authMiddleware = asyncHandler(async (req, res, next) => {
     req.userId = user._id;
     req.jwtPayload = decoded;
 
-    next();
+    // ✅ NEW: remember the viewer so posts/stories respect privacy settings
+    visibilityContext(req, res, next);
   } catch (error) {
     if (error.name === "TokenExpiredError") {
       return res.status(401).json({ message: "Token expired" });

@@ -103,7 +103,7 @@ exports.getNotifications = async (req, res) => {
       .populate({
         path: "senderId",
         select:
-          "firstName lastName fullName profilePicture privacy accountType businessName sadhuName tirthName",
+          "firstName lastName fullName profilePicture privacy accountType businessName sadhuName tirthName username jainAadharStatus",
       })
       .lean();
 

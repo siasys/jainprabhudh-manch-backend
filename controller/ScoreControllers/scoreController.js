@@ -86,15 +86,10 @@ const parseDate = (str) => {
   return isNaN(d.getTime()) ? null : d;
 };
 
-/** Aaj ka din hai ya nahi */
-const isToday = (date) => {
-  const now = new Date();
-  return (
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  );
-};
+/** Aaj ka din hai ya nahi (IST calendar — server TZ se independent) */
+const isToday = (date) =>
+  scoreService.buildPeriodKey("daily", date) ===
+  scoreService.buildPeriodKey("daily", new Date());
 
 // ════════════════════════════════════════════════════════════════════════
 //  1. DAILY SCORE
@@ -289,7 +284,7 @@ const getMonthlyScore = asyncHandler(async (req, res) => {
 /** GET /api/score/yearly/:sanghId?year=2026 */
 const getYearlyScore = asyncHandler(async (req, res) => {
   const { sanghId } = req.params;
-  const year = parseInt(req.query.year, 10) || new Date().getFullYear();
+  const year = parseInt(req.query.year, 10) || scoreService.getCurrentYear();
 
   if (!mongoose.Types.ObjectId.isValid(sanghId)) {
     return res.status(400).json({ success: false, message: "Invalid sanghId" });
@@ -498,115 +493,254 @@ const submitMonthlyForm = asyncHandler(async (req, res) => {
 
 /**
  * GET /api/score/leaderboard?periodType=monthly&periodKey=2026-07&level=city&sanghType=main&limit=20
+ *   &includeZero=1  → 0 score wale sangh bhi list me (default: nahi)
+ *
+ * ACCURACY FIX (2026-12-17):
+ *  - Barabar score wale sanghs ko ab SAME rank milta hai (1, 2, 2, 4 ...).
+ *    Pehle rank sirf list ka index tha, aur tie me order random tha.
+ *  - Tie-break fixed: totalScore → selfScore → naam (har baar same order).
+ *  - 0 score wale sangh rank nahi lete (pehle "Rank 57" jaisa dikhta tha bina
+ *    ek bhi point ke).
+ *  - Poori ranked list ek baar banti hai aur 3 min cache rehti hai — leaderboard
+ *    aur /score/rank/:sanghId dono ISI list se padhte hain, isliye profile par
+ *    dikhne wala rank aur leaderboard ka rank hamesha same hoga.
  */
-const getLeaderboard = asyncHandler(async (req, res) => {
-  const periodType = req.query.periodType || "monthly";
-  const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
+// ⚡ PERF: leaderboard sirf cron/form se badalta hai aur sab users ke liye same
+// hai — 3 min ka in-process cache. Write (form submit / trigger / cron) ke baad
+// "score:" prefix saaf hota hai.
+const memoCache = require("../../utils/memoCache");
 
-  let periodKey = req.query.periodKey;
-  if (!periodKey) {
-    if (periodType === "daily") {
-      periodKey = scoreService.buildPeriodKey(
-        "daily",
-        scoreService.getYesterday(),
-      );
-    } else if (periodType === "monthly") {
-      const prev = scoreService.getPreviousMonth();
-      periodKey = scoreService.buildPeriodKey(
-        "monthly",
-        new Date(prev.year, prev.month - 1, 1),
-      );
-    } else {
-      periodKey = String(new Date().getFullYear());
+/** Query se default periodKey nikalo (daily = kal, monthly = pichla mahina, yearly = is saal) */
+const resolvePeriodKey = (periodType, periodKey) => {
+  if (periodKey) return periodKey;
+  if (periodType === "daily") {
+    return scoreService.buildPeriodKey("daily", scoreService.getYesterday());
+  }
+  if (periodType === "monthly") {
+    const prev = scoreService.getPreviousMonth();
+    return scoreService.monthKey(prev.year, prev.month);
+  }
+  return String(scoreService.getCurrentYear());
+};
+
+/** Deterministic order: total ↓, self ↓, naam ↑ */
+const compareRecords = (a, b) =>
+  (b.totalScore || 0) - (a.totalScore || 0) ||
+  (b.selfScore || 0) - (a.selfScore || 0) ||
+  String(a.sanghName || "").localeCompare(String(b.sanghName || ""));
+
+/** Standard competition ranking — barabar score = barabar rank */
+const assignRanks = (records) => {
+  let lastScore = null;
+  let lastRank = 0;
+  return records.map((r, i) => {
+    const score = r.totalScore || 0;
+    const rank = score === lastScore ? lastRank : i + 1;
+    lastScore = score;
+    lastRank = rank;
+    return { ...r, rank };
+  });
+};
+
+/**
+ * Ek period ki POORI ranked list (cached). Leaderboard aur rank dono yahi use karte hain.
+ * @returns {{ periodType, periodKey, isFinal, board: Array }}
+ */
+const getRankedBoard = async ({
+  periodType = "monthly",
+  periodKey,
+  level,
+  sanghType,
+  includeZero = false,
+}) => {
+  const key = resolvePeriodKey(periodType, periodKey);
+  const cacheKey =
+    "score:board:" +
+    JSON.stringify({ periodType, key, level, sanghType, includeZero });
+
+  return memoCache.remember(cacheKey, 3 * 60 * 1000, async () => {
+    // foundation level ko compare nahi karna — seedha khaali list
+    if (level && !isLevelScored(level)) {
+      return { periodType, periodKey: key, isFinal: true, board: [] };
     }
-  }
 
-  // foundation level ko compare nahi karna — seedha khaali list
-  if (req.query.level && !isLevelScored(req.query.level)) {
-    return res.json({
-      success: true,
-      message: {
-        periodType,
-        periodKey,
-        isFinal: true,
-        count: 0,
-        leaderboard: [],
-      },
-    });
-  }
+    const filter = { periodType, periodKey: key };
+    // level na diya ho to bhi foundation ko bahar rakho (purane records ke liye)
+    filter.level = level || { $nin: SCORE_EXCLUDED_LEVELS };
+    if (sanghType) filter.sanghType = sanghType;
+    if (!includeZero) filter.totalScore = { $gt: 0 };
 
-  const filter = { periodType, periodKey };
-  // level na diya ho to bhi foundation ko bahar rakho (purane records ke liye)
-  filter.level = req.query.level || { $nin: SCORE_EXCLUDED_LEVELS };
-  if (req.query.sanghType) filter.sanghType = req.query.sanghType;
+    let records = await SanghScore.find(filter)
+      .select(
+        "sanghId sanghName level sanghType selfScore receivedScore totalScore formSubmitted formMissed locked",
+      )
+      .lean();
 
-  let records = await SanghScore.find(filter)
-    .select(
-      "sanghId sanghName level sanghType selfScore receivedScore totalScore formSubmitted formMissed locked",
-    )
-    .sort({ totalScore: -1 })
-    .limit(limit)
-    .lean();
+    // yearly snapshot 10 Jan ko pichle saal ka banta hai — chalte saal me
+    // yearly records nahi hote. Tab monthly records jodkar running total do
+    // (getYearlyScore bhi yahi karta hai).
+    let isFinal = true;
+    if (periodType === "yearly" && records.length === 0) {
+      isFinal = false;
+      const match = { periodType: "monthly", year: parseInt(key, 10) };
+      match.level = level || { $nin: SCORE_EXCLUDED_LEVELS };
+      if (sanghType) match.sanghType = sanghType;
 
-  // FIX: yearly snapshot sirf 1 Jan ko pichle saal ka banta hai — chalte saal
-  // me yearly records nahi hote. Tab monthly records jodkar running total do
-  // (getYearlyScore bhi yahi karta hai).
-  let isFinal = true;
-  if (periodType === "yearly" && records.length === 0) {
-    isFinal = false;
-    const match = { periodType: "monthly", year: parseInt(periodKey, 10) };
-    match.level = req.query.level || { $nin: SCORE_EXCLUDED_LEVELS };
-    if (req.query.sanghType) match.sanghType = req.query.sanghType;
-
-    records = await SanghScore.aggregate([
-      { $match: match },
-      {
-        $group: {
-          _id: "$sanghId",
-          sanghName: { $first: "$sanghName" },
-          level: { $first: "$level" },
-          sanghType: { $first: "$sanghType" },
-          selfScore: { $sum: { $ifNull: ["$selfScore", 0] } },
-          receivedScore: { $sum: { $ifNull: ["$receivedScore", 0] } },
-          totalScore: { $sum: { $ifNull: ["$totalScore", 0] } },
-          monthsSubmitted: { $sum: { $cond: ["$formSubmitted", 1, 0] } },
+      records = await SanghScore.aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: "$sanghId",
+            sanghName: { $first: "$sanghName" },
+            level: { $first: "$level" },
+            sanghType: { $first: "$sanghType" },
+            selfScore: { $sum: { $ifNull: ["$selfScore", 0] } },
+            receivedScore: { $sum: { $ifNull: ["$receivedScore", 0] } },
+            totalScore: { $sum: { $ifNull: ["$totalScore", 0] } },
+            monthsSubmitted: { $sum: { $cond: ["$formSubmitted", 1, 0] } },
+          },
         },
-      },
-      { $sort: { totalScore: -1 } },
-      { $limit: limit },
-    ]);
-    records = records.map((r) => ({ ...r, sanghId: r._id }));
-  }
-
-  // ── NEW: har sangh ka location (state/district/city) jodo — podium ke liye ──
-  let locationMap = {};
-  try {
-    const sanghIds = records.map((r) => r.sanghId).filter(Boolean);
-    if (sanghIds.length) {
-      const sanghs = await Sangh()
-        .find({ _id: { $in: sanghIds } })
-        .select("location")
-        .lean();
-      sanghs.forEach((sg) => {
-        locationMap[String(sg._id)] = sg.location || {};
-      });
+      ]);
+      records = records
+        .map((r) => ({ ...r, sanghId: r._id }))
+        .filter((r) => includeZero || (r.totalScore || 0) > 0);
     }
+
+    records.sort(compareRecords);
+    return { periodType, periodKey: key, isFinal, board: assignRanks(records) };
+  });
+};
+
+/** sanghIds ka location map (podium / cards ke liye) */
+const getLocationMap = async (sanghIds) => {
+  const map = {};
+  try {
+    const ids = sanghIds.filter(Boolean);
+    if (!ids.length) return map;
+    const sanghs = await Sangh()
+      .find({ _id: { $in: ids } })
+      .select("location sanghImage")
+      .lean();
+    sanghs.forEach((sg) => {
+      map[String(sg._id)] = {
+        location: sg.location || {},
+        sanghImage: sg.sanghImage || null,
+      };
+    });
   } catch (locErr) {
     console.error("Leaderboard location fetch skipped:", locErr.message);
   }
+  return map;
+};
+
+const isTruthy = (v) => ["1", "true", "yes"].includes(String(v).toLowerCase());
+
+const getLeaderboard = asyncHandler(async (req, res) => {
+  const periodType = req.query.periodType || "monthly";
+  if (!["daily", "monthly", "yearly"].includes(periodType)) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid periodType" });
+  }
+  const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
+
+  const { periodKey, isFinal, board } = await getRankedBoard({
+    periodType,
+    periodKey: req.query.periodKey,
+    level: req.query.level,
+    sanghType: req.query.sanghType,
+    includeZero: isTruthy(req.query.includeZero),
+  });
+
+  const top = board.slice(0, limit);
+  const metaMap = await getLocationMap(top.map((r) => r.sanghId));
 
   return res.json({
     success: true,
     message: {
       periodType,
       periodKey,
-      isFinal, // yearly: false = saal chal raha hai (monthly ka running total)
-      count: records.length,
-      leaderboard: records.map((r, i) => ({
-        rank: i + 1,
+      isFinal, // yearly: false = saal abhi chal raha hai (monthly ka running total)
+      count: top.length,
+      totalRanked: board.length, // poori list me kitne sangh rank me hain
+      leaderboard: top.map((r) => ({
         ...r,
-        location: locationMap[String(r.sanghId)] || {},
+        location: metaMap[String(r.sanghId)]?.location || {},
+        sanghImage: metaMap[String(r.sanghId)]?.sanghImage || null,
       })),
+    },
+  });
+});
+
+/**
+ * GET /api/score/rank/:sanghId?periodType=monthly&periodKey=...
+ *
+ * NAYA (2026-12-17): ek sangh ka asli rank — top-N list me na ho tab bhi.
+ * Teen rank deta hai:
+ *   overall → saare scored sangh (foundation chhod ke)
+ *   type    → same sanghType (main / women / youth / veerSena)
+ *   level   → same level + same sanghType (city ke saath city, etc.)
+ * Score 0 ho to rank null (rank sirf points wale sanghon me).
+ */
+const getSanghRank = asyncHandler(async (req, res) => {
+  const { sanghId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(sanghId)) {
+    return res.status(400).json({ success: false, message: "Invalid sanghId" });
+  }
+  const periodType = req.query.periodType || "monthly";
+  if (!["daily", "monthly", "yearly"].includes(periodType)) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid periodType" });
+  }
+
+  const sangh = await Sangh()
+    .findById(sanghId)
+    .select("name level sanghType")
+    .lean();
+  if (!sangh) {
+    return res.status(404).json({ success: false, message: "Sangh not found" });
+  }
+  if (!isLevelScored(sangh.level)) {
+    return res.json({
+      success: true,
+      message: { sanghId, scoringApplicable: false, periodType },
+    });
+  }
+
+  const sanghType = sangh.sanghType || "main";
+  const base = { periodType, periodKey: req.query.periodKey };
+  const [overall, byType, byLevel] = await Promise.all([
+    getRankedBoard(base),
+    getRankedBoard({ ...base, sanghType }),
+    getRankedBoard({ ...base, sanghType, level: sangh.level }),
+  ]);
+
+  const find = (b) => {
+    const r = b.board.find((x) => String(x.sanghId) === String(sanghId));
+    return {
+      rank: r ? r.rank : null,
+      outOf: b.board.length,
+    };
+  };
+  const me = overall.board.find((x) => String(x.sanghId) === String(sanghId));
+
+  return res.json({
+    success: true,
+    message: {
+      sanghId,
+      sanghName: sangh.name,
+      level: sangh.level,
+      sanghType,
+      periodType,
+      periodKey: overall.periodKey,
+      isFinal: overall.isFinal,
+      totalScore: me?.totalScore || 0,
+      selfScore: me?.selfScore || 0,
+      receivedScore: me?.receivedScore || 0,
+      overall: find(overall),
+      type: find(byType),
+      level: find(byLevel),
     },
   });
 });
@@ -688,6 +822,7 @@ module.exports = {
   getScoreHistory,
   submitMonthlyForm,
   getLeaderboard,
+  getSanghRank,
   getScoreConfig,
   triggerDaily,
   triggerMonthly,

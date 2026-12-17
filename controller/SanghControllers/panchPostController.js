@@ -64,10 +64,12 @@ const getPanchPosts = asyncHandler(async (req, res) => {
   try {
     const { panchId } = req.params;
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    // ✅ (2.2.0, item 18) page size capped at 50
+    const limit = Math.min(parseInt(req.query.limit) || 10, 50);
     const skip = (page - 1) * limit;
-    // Verify Panch exists
-    const panchGroup = await Panch.findById(panchId);
+    // Verify Panch exists (✅ 2.2.0: exists() instead of loading the whole
+    // Panch document with all member details just for this check)
+    const panchGroup = await Panch.exists({ _id: panchId });
     if (!panchGroup) {
       return errorResponse(res, 'Panch group not found', 404);
     }
@@ -79,8 +81,8 @@ const getPanchPosts = asyncHandler(async (req, res) => {
     })
       .populate('panchId', 'accessId')
       .populate('sanghId', 'name level location')
-      .populate('comments.user', 'firstName lastName fullName profilePicture')
-      .populate('comments.replies.user', 'firstName lastName fullName profilePicture')
+      .populate('comments.user', 'firstName lastName fullName profilePicture username jainAadharStatus')
+      .populate('comments.replies.user', 'firstName lastName fullName profilePicture username jainAadharStatus')
       .sort('-createdAt')
       .skip(skip)
       .limit(limit);
@@ -107,13 +109,14 @@ const getPanchPosts = asyncHandler(async (req, res) => {
 const getAllPanchPosts = asyncHandler(async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    // ✅ (2.2.0, item 18) page size capped at 50
+    const limit = Math.min(parseInt(req.query.limit) || 10, 50);
     const skip = (page - 1) * limit;
     
     // Get all visible Panch posts
     const posts = await PanchPost.find({ isHidden: false })
       .populate("sanghId", "name level location")
-      .populate("comments.user", "firstName lastName fullName profilePicture")
+      .populate("comments.user", "firstName lastName fullName profilePicture username jainAadharStatus")
       .sort("-createdAt")
       .skip(skip)
       .limit(limit)
@@ -185,7 +188,7 @@ const commentOnPanchPost = asyncHandler(async (req, res) => {
     await post.save();
     // Populate user details in the comment
     const populatedPost = await PanchPost.findById(postId)
-      .populate('comments.user', 'firstName lastName fullName profilePicture');
+      .populate('comments.user', 'firstName lastName fullName profilePicture username jainAadharStatus');
     const populatedComment = populatedPost.comments.id(comment._id);
     return successResponse(res, populatedComment, 'Comment added successfully');
   } catch (error) {
@@ -220,10 +223,10 @@ const replyToComment = asyncHandler(async (req, res) => {
 
     // ✅ Yeh populate ka sahi tarika hai
     const populatedPost = await PanchPost.findById(postId)
-      .populate('comments.user', 'firstName lastName fullName profilePicture')
+      .populate('comments.user', 'firstName lastName fullName profilePicture username jainAadharStatus')
       .populate({
         path: 'comments.replies.user', 
-        select: 'firstName lastName fullName profilePicture'
+        select: 'firstName lastName fullName profilePicture username jainAadharStatus'
       });
 
     const populatedReply = populatedPost.comments.id(commentId).replies.slice(-1)[0]; // ✅ Get last added reply

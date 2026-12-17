@@ -2,6 +2,7 @@ const multer = require("multer");
 const multerS3 = require("multer-s3");
 const { s3Client, PutObjectCommand } = require("../config/s3Config");
 const { queueVideoShrink } = require("../utils/videoShrink");
+const { createAndUploadVariants } = require("../utils/imageVariants");
 const path = require("path");
 const sharp = require("sharp");
 const ffmpeg = require("fluent-ffmpeg");
@@ -374,6 +375,22 @@ const compressFiles = async (req, res, next) => {
   }
 };
 
+// ✅ NEW (2.2.0, items 30/45): which uploads also get small/medium/large
+// photo copies. Only social post and story photos (where the app shows
+// grids / feed sizes); every other module uploads exactly as before.
+const wantsImageVariants = (file, req, folder) => {
+  if (!file.mimetype?.startsWith("image/")) return false;
+  if (String(process.env.IMAGE_VARIANTS || "").toLowerCase() === "off") return false;
+  const base = String(req?.baseUrl || "");
+  if (["image", "image1", "image2", "image3"].includes(file.fieldname)) {
+    return base.startsWith("/api/posts");
+  }
+  if (file.fieldname === "media") {
+    return base.startsWith("/api/stories") && folder === "stories/";
+  }
+  return false;
+};
+
 // Upload to S3 and CLEANUP
 const uploadToS3 = async (req, res, next) => {
   try {
@@ -429,7 +446,29 @@ const uploadToS3 = async (req, res, next) => {
         }
       }
 
-      // Post videos: a background job makes a smaller 720p copy and points
+      // ✅ NEW (2.2.0): photo copies for post / story photos. Never fails the
+      // upload: on any error only the original is kept (file.variants unset).
+      if (wantsImageVariants(file, req, folder) && file.buffer) {
+        const variants = await createAndUploadVariants(
+          file.buffer,
+          key,
+          async (variantKeyName, body) => {
+            await s3Client.send(
+              new PutObjectCommand({
+                Bucket: process.env.AWS_BUCKET_NAME,
+                Key: variantKeyName,
+                Body: body,
+                ContentType: "image/jpeg",
+                CacheControl: "public, max-age=31536000, immutable",
+              }),
+            );
+            return `https://${process.env.AWS_BUCKET_NAME}.s3.${process.env.AWS_REGION}.amazonaws.com/${variantKeyName}`;
+          },
+        );
+        if (variants) file.variants = variants;
+      }
+
+      // Post videos: a background job makes a smaller copy (up to 1080p, plus a 720p url720 copy since 2.2.0) and points
       // the post at it (utils/videoShrink.js). The upload doesn't wait for it.
       if (file.fieldname === "video" && file.mimetype?.startsWith("video/")) {
         queueVideoShrink(file.buffer, { location: file.location, key });

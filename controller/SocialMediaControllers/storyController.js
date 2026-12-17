@@ -11,6 +11,11 @@ const Notification = require("../../model/SocialMediaModels/notificationModel");
 
 const { moderateImage, moderateVideo } = require("../../utils/moderation");
 const { default: mongoose } = require("mongoose");
+const {
+  parseVisibility,
+  loadViewerContext,
+  canViewItem,
+} = require("../../utils/visibility");
 
 const createStory = asyncHandler(async (req, res) => {
   try {
@@ -36,11 +41,30 @@ const createStory = asyncHandler(async (req, res) => {
     text = safeParse(text);
     textStyle = safeParse(textStyle);
 
+    // ✅ NEW: caption + privacy for every media item of this upload
+    const { visibility, allowedUsers } = parseVisibility(req.body);
+    const rawCaption = req.body.caption;
+    let captionList = safeParse(rawCaption);
+    if (!Array.isArray(captionList)) captionList = [String(rawCaption || "")];
+    const captionAt = (i) =>
+      String(captionList[i] ?? captionList[0] ?? "").slice(0, 500);
+    const sharedPostId =
+      req.body.sharedPostId && mongoose.Types.ObjectId.isValid(req.body.sharedPostId)
+        ? new mongoose.Types.ObjectId(req.body.sharedPostId)
+        : null;
+    const extraFields = (i) => ({
+      caption: captionAt(i),
+      visibility,
+      allowedUsers,
+      ...(sharedPostId ? { sharedPost: sharedPostId } : {}),
+    });
+
     // Convert uploaded files
     const mediaFiles = req.files
       ? req.files.map((file) => ({
           location: file.location,
           type: type || "image",
+          variants: file.variants || null, // ✅ NEW (2.2.0) photo copies
         }))
       : [];
 
@@ -62,14 +86,20 @@ const createStory = asyncHandler(async (req, res) => {
             .map((id) => new mongoose.Types.ObjectId(id))
         : [];
 
+      const sizes = {};
+      ["small", "medium", "large"].forEach((k) => {
+        if (file.variants?.[k]) sizes[k] = convertS3UrlToCDN(file.variants[k]);
+      });
       mediaArray.push({
         url: cdnUrl,
+        ...sizes,
         type: file.type,
         text: mediaText,
         textStyle: Array.isArray(textStyle)
           ? textStyle[index] || {}
           : textStyle || {},
         mentionUsers: mediaMentions,
+        ...extraFields(index),
         createdAt: new Date(),
       });
     }
@@ -88,6 +118,7 @@ const createStory = asyncHandler(async (req, res) => {
               .filter((id) => mongoose.Types.ObjectId.isValid(id))
               .map((id) => new mongoose.Types.ObjectId(id))
           : [],
+        ...extraFields(0),
         createdAt: new Date(),
       });
     }
@@ -97,6 +128,8 @@ const createStory = asyncHandler(async (req, res) => {
       userId,
       isSanghStory: isSanghStory === "true",
       createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      // ✅ NEW (2.2.0): new media never goes into a story that is already in a highlight
+      isHighlighted: { $ne: true },
     });
 
     let savedStory;
@@ -165,10 +198,10 @@ const createStory = asyncHandler(async (req, res) => {
     }
     // 📌 Populate mentionUsers properly
     const populatedStory = await Story.findById(savedStory._id)
-      .populate("userId", "fullName profilePicture")
+      .populate("userId", "fullName profilePicture username jainAadharStatus")
       .populate(
         "media.mentionUsers",
-        "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+        "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       );
 
     res.status(201).json({
@@ -231,20 +264,26 @@ const getAllStories = asyncHandler(async (req, res) => {
 
     const storyUserIds = new Set([...followingIds, ...followerIds, userId]);
 
-    // ✅ Fetch stories WITHOUT createdAt filter
+    // ✅ (2.2.0) Only story docs from the last 48 h can still hold media from
+    // the last 24 h (media is added to a doc for at most 24 h after it is made).
+    // Older docs are kept for highlights / archive, so they are skipped here.
     const stories = await Story.find({
       userId: {
         $in: Array.from(storyUserIds),
         $nin: hiddenByUserIds,
       },
       _id: { $nin: hideStoryIds },
+      createdAt: { $gte: new Date(Date.now() - 48 * 60 * 60 * 1000) },
     })
       .populate(
         "userId",
-        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName",
+        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
-      .populate("media.mentionUsers", "fullName profilePicture _id");
+      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus");
+
+    // ✅ NEW: privacy — the logged-in viewer only gets media they may see
+    const viewerCtx = await loadViewerContext(req.user._id);
 
     // ✅ MEDIA LEVEL 24h FILTER
     const filteredStories = stories
@@ -254,7 +293,8 @@ const getAllStories = asyncHandler(async (req, res) => {
         const filteredMedia = storyObj.media.filter(
           (mediaItem) =>
             mediaItem.createdAt &&
-            new Date(mediaItem.createdAt) >= twentyFourHoursAgo,
+            new Date(mediaItem.createdAt) >= twentyFourHoursAgo &&
+            canViewItem(mediaItem, story.userId, viewerCtx),
         );
 
         if (filteredMedia.length === 0) return null;
@@ -311,17 +351,21 @@ const getStoriesByUser = asyncHandler(async (req, res) => {
       });
     }
 
-    // ✅ Fetch WITHOUT createdAt filter
+    // ✅ (2.2.0) last 48 h of story docs only (see getAllStories)
     const stories = await Story.find({
       userId: targetUserId,
       _id: { $nin: hideStoryIds },
+      createdAt: { $gte: new Date(Date.now() - 48 * 60 * 60 * 1000) },
     })
       .populate(
         "userId",
-        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName",
+        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
-      .populate("media.mentionUsers", "fullName profilePicture _id");
+      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus");
+
+    // ✅ NEW: privacy — the logged-in viewer only gets media they may see
+    const viewerCtx = await loadViewerContext(req.user._id);
 
     // ✅ MEDIA LEVEL FILTER
     const filteredStories = stories
@@ -329,7 +373,8 @@ const getStoriesByUser = asyncHandler(async (req, res) => {
         const filteredMedia = story.media.filter(
           (mediaItem) =>
             mediaItem.createdAt &&
-            new Date(mediaItem.createdAt) >= twentyFourHoursAgo,
+            new Date(mediaItem.createdAt) >= twentyFourHoursAgo &&
+            canViewItem(mediaItem, story.userId, viewerCtx),
         );
 
         if (filteredMedia.length === 0) return null;
@@ -599,7 +644,7 @@ const getStoryViews = asyncHandler(async (req, res) => {
   await story.populate({
     path: "media.views.userId",
     select:
-      "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+      "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
   });
 
   // Get the populated media again
@@ -626,6 +671,8 @@ const getStoryViews = asyncHandler(async (req, res) => {
         name: displayName,
         accountType: v.userId.accountType,
         profilePicture: v.userId.profilePicture,
+        username: v.userId.username,
+        jainAadharStatus: v.userId.jainAadharStatus,
         viewedAt: v.viewedAt,
       };
     }),
@@ -703,7 +750,7 @@ const getStoryMediaLikes = asyncHandler(async (req, res) => {
   const story = await Story.findById(storyId).populate({
     path: "media.likes.userId",
     select:
-      "fullName profilePicture accountType businessName sadhuName tirthName",
+      "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
   });
 
   if (!story) {
@@ -870,7 +917,7 @@ const getStoryMediaComments = asyncHandler(async (req, res) => {
   const story = await Story.findById(storyId).populate({
     path: "media.comments.userId",
     select:
-      "fullName profilePicture accountType businessName sadhuName tirthName",
+      "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
   });
 
   if (!story) {
@@ -988,7 +1035,7 @@ const getMutedStoryUsers = asyncHandler(async (req, res) => {
   const user = await User.findById(currentUserId).populate({
     path: "mutedStoryUsers",
     select:
-      "fullName profilePicture accountType businessName sadhuName tirthName",
+      "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
   });
 
   if (!user) {

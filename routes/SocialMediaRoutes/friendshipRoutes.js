@@ -11,6 +11,12 @@ const {
     rejectFollowRequest
 } = require('../../controller/SocialMediaControllers/friendshipController');
 const { authMiddleware } = require('../../middlewares/authMiddlewares')
+const {
+    getCloseFriends,
+    setCloseFriends,
+    addCloseFriend,
+    removeCloseFriend,
+} = require('../../controller/SocialMediaControllers/closeFriendsController');
 const rateLimit = require('express-rate-limit');
 const router = express.Router();
 
@@ -33,6 +39,12 @@ router.post('/follow', followActionLimiter, followUser);
 // Unfollow a user
 router.post('/unfollow', followActionLimiter, unfollowUser);
 router.post('/reject', rejectFollowRequest);
+
+// ✅ NEW: Close friends list (post/story privacy)
+router.get('/close-friends', getCloseFriends);
+router.put('/close-friends', setCloseFriends);
+router.post('/close-friends/:userId', addCloseFriend);
+router.delete('/close-friends/:userId', removeCloseFriend);
 
 // Get all followers of a user
 router.get('/followers/:userId', getFollowers);

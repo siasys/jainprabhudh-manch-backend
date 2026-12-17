@@ -29,6 +29,7 @@ const {
   updateWatchTime,
   getCollabPostsByUser,
   getMyScheduledPosts,
+  setPostInterest,
 } = require("../../controller/SocialMediaControllers/postController");
 const {
   getRecommendedVideos,
@@ -36,12 +37,15 @@ const {
   postViews,
 } = require("../../controller/SocialMediaControllers/recommendationController");
 const { authMiddleware } = require('../../middlewares/authMiddlewares');
+const { optionalAuth } = require('../../middlewares/optionalAuth');
 const rateLimit = require('express-rate-limit');
 
 const router = express.Router();
-router.get("/videos", getAllVideoPosts);
+// ✅ NEW: optionalAuth → guests see only public posts, logged-in users see
+// what their privacy settings allow (utils/visibility.js)
+router.get("/videos", optionalAuth, getAllVideoPosts);
 
-router.get("/:postId", getPostById);
+router.get("/:postId", optionalAuth, getPostById);
 // router.get("/public/:postId", getPostById);
 // Apply authentication middleware to all routes
 router.use(authMiddleware);
@@ -66,6 +70,7 @@ const postCreationLimiter = rateLimit({
 router.post('/create', createPost, postCreationLimiter);
 router.post("/:postId/share", sharePost);
 router.post("/:postId/save", toggleSavePost);
+router.post("/:postId/interest", setPostInterest); // ✅ NEW: Minis interested / not interested
 
 router.get('/', getAllPosts);
 router.get('/combined-feed', getCombinedFeed);

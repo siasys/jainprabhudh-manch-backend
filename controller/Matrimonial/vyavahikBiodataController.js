@@ -788,10 +788,9 @@ const getAllBiodatas = async (req, res) => {
     if (dobPlace) {
       filter.dobPlace = { $regex: dobPlace, $options: "i" };
     }
-    const biodatas = await VyavahikBiodata.find(filter).populate(
-      "userId",
-      "firstName lastName fullName profilePicture",
-    );
+    const biodatas = await VyavahikBiodata.find(filter)
+      .populate("userId", "firstName lastName fullName profilePicture")
+      .lean(); // ⚡ plain objects — same JSON, kam memory/CPU
     res.status(200).json({
       success: true,
       data: biodatas,

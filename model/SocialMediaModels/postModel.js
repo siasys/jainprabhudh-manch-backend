@@ -1,4 +1,8 @@
 const mongoose = require("mongoose");
+const {
+  getRequestViewer,
+  postVisibilityFilter,
+} = require("../../utils/visibility");
 
 const postSchema = new mongoose.Schema(
   {
@@ -45,6 +49,12 @@ const postSchema = new mongoose.Schema(
         thumbnail: {
           type: String,
         },
+        // ✅ NEW (2.2.0, items 30/45): smaller copies made at upload so the app
+        // can download only the size it shows. Old posts have only `url`.
+        small: { type: String }, // ≈320 px wide (grids, thumbnails)
+        medium: { type: String }, // ≈720 px wide (feed on mobile data)
+        large: { type: String }, // ≤1080 px wide (full screen)
+        url720: { type: String }, // videos: 720p copy for mobile data
       },
     ],
     isBoosted: {
@@ -69,6 +79,8 @@ const postSchema = new mongoose.Schema(
       type: String,
       enum: ["1 Day", "1 Week", "1 Month", "Always"],
     },
+    // Poll creator can allow people to pick more than one option
+    allowMultiple: { type: Boolean, default: false },
     pollVotes: {
       type: Map,
       of: [mongoose.Schema.Types.ObjectId],
@@ -114,6 +126,8 @@ const postSchema = new mongoose.Schema(
         respondedAt: { type: Date, default: null },
       },
     ],
+    // ✅ NEW: when the owner last edited caption / location / tags / collabs
+    editedAt: { type: Date, default: null },
     // ✅ NEW: Schedule post — kab publish ho + current status
     scheduledAt: {
       type: Date,
@@ -124,6 +138,15 @@ const postSchema = new mongoose.Schema(
       enum: ["published", "scheduled"],
       default: "published",
     },
+    // ✅ NEW: Post privacy — public / followers / close_friends / only
+    // (see utils/visibility.js). Old posts without the field are public.
+    visibility: {
+      type: String,
+      enum: ["public", "followers", "close_friends", "only"],
+      default: "public",
+    },
+    // Used when visibility === "only"
+    allowedUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
     watchTime: {
       type: Number,
       default: 0,
@@ -258,6 +281,11 @@ postSchema.index({ user: 1, createdAt: -1 }); // For user profile posts
 postSchema.index({ isHidden: 1, createdAt: -1 }); // For filtering hidden posts
 postSchema.index({ user: 1, isHidden: 1 }); // For quickly finding a user's visible posts
 
+// ✅ NEW (2.2.0, items 6/14/24): Explore search by place and hashtag
+postSchema.index({ "postLocation.city": 1, createdAt: -1 });
+postSchema.index({ "postLocation.name": 1, createdAt: -1 });
+postSchema.index({ hashtags: 1, createdAt: -1 });
+
 // Add text index for search functionality
 postSchema.index({ caption: "text" }); // Enables text search on captions
 
@@ -332,6 +360,18 @@ postSchema.pre(/^find/, function (next) {
     },
   ]);
   next();
+});
+
+// ✅ NEW: Post privacy — every find query made while handling a logged-in
+// request only returns posts that viewer may see. No request context (cron,
+// scripts) → no filter. Bypass: .setOptions({ includeAllVisibility: true })
+postSchema.index({ visibility: 1, user: 1 });
+postSchema.pre(/^find/, async function () {
+  const opts = this.options || (this.getOptions && this.getOptions()) || {};
+  if (opts.includeAllVisibility) return;
+  const ctx = await getRequestViewer();
+  if (!ctx) return;
+  this.and([postVisibilityFilter(ctx, "user")]);
 });
 
 const Post = mongoose.model("Post", postSchema);

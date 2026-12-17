@@ -2,6 +2,7 @@
 // Token ho to viewer set karo, na ho / invalid / expired ho to bhi request aage jaane do (guest).
 // Existing authMiddleware ko touch nahi kiya — ye alag file hai.
 const jwt = require("jsonwebtoken");
+const { visibilityContext } = require("../utils/visibility");
 const User = require("../model/UserRegistrationModels/userModel");
 
 const optionalAuth = async (req, res, next) => {
@@ -34,7 +35,8 @@ const optionalAuth = async (req, res, next) => {
     req.viewer = null;
   }
 
-  next();
+  // ✅ NEW: guests only see public posts; logged-in viewers see what they may
+  visibilityContext(req, res, next);
 };
 
 module.exports = { optionalAuth };

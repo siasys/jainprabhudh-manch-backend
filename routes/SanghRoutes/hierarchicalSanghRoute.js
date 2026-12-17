@@ -48,6 +48,13 @@ router.get("/generate-appointment-letter/:userId", generateAppointmentLetter);
 
 // Protect all routes
 router.use(authMiddleware);
+// ⚡ PERF: sangh list 60s cache hoti hai — koi bhi write (create/update/
+// member/follow) aaye to turant saaf, taaki nayi entry turant dikhe.
+const memoCache = require('../../utils/memoCache');
+router.use((req, res, next) => {
+  if (req.method !== 'GET') memoCache.clearPrefix('sanghs:');
+  next();
+});
 router.post('/switch-sangh-token', authMiddleware, switchToSanghToken);
 
 

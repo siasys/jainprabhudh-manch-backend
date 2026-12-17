@@ -28,6 +28,12 @@ const { sendVerificationWhatsApp } = require("../../services/Whatsapphelper"); /
 const { s3Client, DeleteObjectCommand } = require("../../config/s3Config");
 const mongoose = require("mongoose");
 const { processUserLocation } = require("../../helpers/locationHelper");
+const {
+  normalizeUsername,
+  validateUsername,
+  baseFromName,
+  generateUniqueUsername,
+} = require("../../utils/username");
 // const authLimiter = rateLimit({
 //     windowMs: 15 * 60 * 1000, // 15 minutes
 //     max: 5,
@@ -356,7 +362,22 @@ const registerFinalUser = asyncHandler(async (req, res) => {
     isEmailVerified = false,
     isPhoneVerified = false,
     country,
+    username: requestedUsername,
   } = userData;
+
+  // ✅ NEW (2.2.0, item 38): optional username at signup. If not sent, the
+  // user model creates one from the name (rajjain, rajjain2, ...).
+  let signupUsername;
+  if (requestedUsername !== undefined && requestedUsername !== null && String(requestedUsername).trim() !== "") {
+    const check = validateUsername(requestedUsername);
+    if (!check.valid) {
+      return errorResponse(res, check.reason, 400);
+    }
+    if (await User.exists({ username: check.username })) {
+      return errorResponse(res, "This username is already taken", 400);
+    }
+    signupUsername = check.username;
+  }
 
   // Duplicate check only against accountType "user"
   if (accountType === "user") {
@@ -439,6 +460,9 @@ const registerFinalUser = asyncHandler(async (req, res) => {
   if (country) {
     newUserData.location = { country };
   }
+  if (signupUsername) {
+    newUserData.username = signupUsername;
+  }
 
   // DB me koi purana unique index (jaise email_1) bacha ho to raw Mongo error
   // seedha app ke popup me chala jata tha. Ab friendly message jayega.
@@ -452,6 +476,13 @@ const registerFinalUser = asyncHandler(async (req, res) => {
         `[registerFinalUser] E11000 on "${dupField}" for accountType "${accountType}". ` +
           `Check db.users.getIndexes() for a leftover unique index.`,
       );
+      if (dupField === "username") {
+        return errorResponse(
+          res,
+          "This username is already taken, please choose another.",
+          409,
+        );
+      }
       return errorResponse(
         res,
         dupField === "phoneNumber"
@@ -1707,6 +1738,7 @@ const getAllUsers = asyncHandler(async (req, res) => {
       { firstName: searchRegex },
       { lastName: searchRegex },
       { fullName: searchRegex },
+      { username: searchRegex },
       { businessName: searchRegex },
       { tirthName: searchRegex },
       { sadhuName: searchRegex },
@@ -1927,6 +1959,30 @@ const getUserById = asyncHandler(async (req, res) => {
    *  - .lean() — double toObject() ka kaam bach jata hai
    *  - block + currentUser + count queries Promise.all me parallel
    * ================================================================= */
+  // ⚡ PERF (opt-in): ?basic=1 sirf apni profile ke liye — Sangh / Veer Sena
+  // jaise screens ko bas location + roles chahiye; posts/counts ki 3 queries
+  // aur populate ki zaroorat nahi. Dusre user ke liye niche wala normal flow.
+  if (
+    (req.query.basic === "1" || req.query.basic === "true") &&
+    id === currentUserId
+  ) {
+    const basicUser = await User.findById(id)
+      .select(
+        "firstName lastName fullName profilePicture location accountType " +
+          "role sanghRoles panchRoles tirthRoles vyaparRoles sadhuRoles jainAadharNumber " +
+          "businessName sadhuName tirthName gender phoneNumber " +
+          "username usernameChangedAt jainAadharStatus jobRole",
+      )
+      .lean();
+    if (!basicUser) {
+      return res.status(404).json({ error: "User not found" });
+    }
+    if (basicUser.profilePicture) {
+      basicUser.profilePicture = convertS3UrlToCDN(basicUser.profilePicture);
+    }
+    return res.json(basicUser);
+  }
+
   if (req.query.slim === "1" || req.query.slim === "true") {
     const postsLimit = Math.min(
       Math.max(parseInt(req.query.postsLimit, 10) || 12, 1),
@@ -2016,7 +2072,7 @@ const getUserById = asyncHandler(async (req, res) => {
     )
     .populate(
       "friends",
-      "firstName lastName profilePicture accountType businessName accountTitle sadhuName tirthName",
+      "firstName lastName profilePicture accountType businessName accountTitle sadhuName tirthName username jainAadharStatus",
     )
     .populate({
       path: "posts",
@@ -2071,12 +2127,12 @@ const getUserActivityByType = asyncHandler(async (req, res) => {
 
   const user = await User.findById(id).populate({
     path: `activity.${type}.postId`,
-    select: "caption media createdAt user likes comments postType type sanghId",
+    select: "caption media createdAt user likes comments postType type sanghId postLocation",
     populate: [
       {
         path: "user",
         select:
-          "fullName profilePicture accountType sadhuName tirthName businessName",
+          "fullName profilePicture accountType sadhuName tirthName businessName username jainAadharStatus",
       },
       {
         path: "sanghId",
@@ -2321,11 +2377,101 @@ const updateUserById = asyncHandler(async (req, res) => {
   delete updates.token;
   delete updates.profilePicture;
   delete updates.coverPicture;
+  // ✅ NEW (2.2.0): fields only the server / admins may change. Without this a
+  // user could mark their own Shravak card "verified" (the verified badge,
+  // item 32) or give themselves roles. They are silently ignored.
+  [
+    "role",
+    "adminPermissions",
+    "adminVerifiedAt",
+    "jainAadharStatus",
+    "jainAadharApplication",
+    "jainAadharNumber",
+    "sanghRoles",
+    "panchRoles",
+    "tirthRoles",
+    "vyaparRoles",
+    "sadhuRoles",
+    "accountStatus",
+    "mergedInto",
+    "usernameChangedAt",
+    "loginAttempts",
+    "lockUntil",
+    "fcmTokens",
+    "deletedAt",
+    "_id",
+  ].forEach((f) => delete updates[f]);
 
   const user = await User.findById(id);
   if (!user) {
     return res.status(404).json({ error: "User not found" });
   }
+
+  // ====================================================
+  // ✅ NEW (2.2.0, item 38): username — validated, unique, and the user may
+  // change it only once after it is set.
+  // ====================================================
+  let usernameChanged = false;
+  if (Object.prototype.hasOwnProperty.call(updates, "username")) {
+    const raw = updates.username;
+    delete updates.username;
+    const wanted = normalizeUsername(raw);
+    if (wanted && wanted !== (user.username || "")) {
+      if (user.username && user.usernameChangedAt) {
+        return res.status(400).json({
+          success: false,
+          message: "Username can be changed only once",
+        });
+      }
+      const check = validateUsername(wanted);
+      if (!check.valid) {
+        return res.status(400).json({ success: false, message: check.reason });
+      }
+      const taken = await User.exists({
+        username: check.username,
+        _id: { $ne: user._id },
+      });
+      if (taken) {
+        return res.status(400).json({
+          success: false,
+          message: "This username is already taken",
+        });
+      }
+      updates.username = check.username;
+      usernameChanged = true;
+    }
+  }
+
+  // ✅ NEW (2.2.0, item 35): job role
+  if (Object.prototype.hasOwnProperty.call(updates, "jobRole")) {
+    updates.jobRole = String(updates.jobRole ?? "").trim().slice(0, 60);
+  }
+  if (Object.prototype.hasOwnProperty.call(updates, "businessName")) {
+    updates.businessName = String(updates.businessName ?? "").trim();
+  }
+
+  // ✅ NEW (2.2.0, item 35): location may arrive as an object, a JSON string
+  // (FormData), or as "location.city" / "location.state" keys.
+  if (typeof updates.location === "string") {
+    try {
+      const parsed = JSON.parse(updates.location);
+      if (parsed && typeof parsed === "object") updates.location = parsed;
+      else delete updates.location;
+    } catch {
+      delete updates.location;
+    }
+  }
+  const dottedLocation = {};
+  ["city", "state"].forEach((k) => {
+    const key = `location.${k}`;
+    if (Object.prototype.hasOwnProperty.call(updates, key)) {
+      const v = updates[key];
+      delete updates[key];
+      if (typeof v === "string" || typeof v === "number") {
+        dottedLocation[k] = String(v).trim();
+      }
+    }
+  });
 
   // Helper to delete from S3
   const deleteFromS3 = async (fileUrl) => {
@@ -2360,12 +2506,35 @@ const updateUserById = asyncHandler(async (req, res) => {
   // address aur postal yahan store nahi hote.
   // ====================================================
   if (updates.location && typeof updates.location === "object") {
-    const processed = processUserLocation(updates.location);
+    // Only city/state from the edit screen? Keep the rest of the saved location.
+    const incoming = { ...updates.location };
+    const keys = Object.keys(incoming);
+    const onlyCityState =
+      keys.length > 0 && keys.every((k) => k === "city" || k === "state");
+    const merged = onlyCityState
+      ? {
+          ...(user.location?.toObject ? user.location.toObject() : user.location || {}),
+          ...incoming,
+        }
+      : incoming;
+    const processed = processUserLocation(merged);
     if (processed && Object.keys(processed).length > 0) {
       updateData.location = processed;
     } else {
       delete updateData.location;
     }
+  }
+  // "location.city" / "location.state" keys: update only those sub-fields
+  Object.entries(dottedLocation).forEach(([k, v]) => {
+    if (updateData.location && typeof updateData.location === "object") {
+      updateData.location[k] = v;
+    } else {
+      updateData[`location.${k}`] = v;
+    }
+  });
+  if (usernameChanged && user.username) {
+    // first change of an existing username: no more changes after this
+    updateData.usernameChangedAt = new Date();
   }
 
   // ====================================================
@@ -2406,11 +2575,22 @@ const updateUserById = asyncHandler(async (req, res) => {
     updateData.coverPicture = null;
   }
 
-  const updatedUser = await User.findByIdAndUpdate(
-    id,
-    { $set: updateData },
-    { new: true, runValidators: true },
-  ).select("-password -__v");
+  let updatedUser;
+  try {
+    updatedUser = await User.findByIdAndUpdate(
+      id,
+      { $set: updateData },
+      { new: true, runValidators: true },
+    ).select("-password -__v");
+  } catch (err) {
+    if (err && err.code === 11000 && /username/.test(err.message || "")) {
+      return res.status(400).json({
+        success: false,
+        message: "This username is already taken",
+      });
+    }
+    throw err;
+  }
 
   res.json({
     success: true,
@@ -2552,11 +2732,12 @@ const searchUsers = asyncHandler(async (req, res) => {
         { firstName: { $regex: query, $options: "i" } },
         { lastName: { $regex: query, $options: "i" } },
         { fullName: { $regex: query, $options: "i" } },
+        { username: { $regex: query, $options: "i" } },
         { phoneNumber: { $regex: query, $options: "i" } },
         { email: { $regex: query, $options: "i" } },
       ],
     })
-      .select("_id firstName lastName phoneNumber email roles profilePicture")
+      .select("_id firstName lastName phoneNumber email roles profilePicture username jainAadharStatus")
       .limit(10);
 
     // Format user data for frontend
@@ -2567,6 +2748,8 @@ const searchUsers = asyncHandler(async (req, res) => {
       email: user.email || "",
       roles: user.role || [],
       profilePicture: user.profilePicture || "",
+      username: user.username || "",
+      jainAadharStatus: user.jainAadharStatus,
     }));
 
     return successResponse(res, formattedUsers, "Users retrieved successfully");
@@ -2574,6 +2757,48 @@ const searchUsers = asyncHandler(async (req, res) => {
     return errorResponse(res, error.message, 500);
   }
 });
+// ✅ NEW (2.2.0, item 38): GET /api/user/username-available?username=<name>
+// Works with or without a login (signup screens use it too).
+const checkUsernameAvailable = asyncHandler(async (req, res) => {
+  const raw = req.query.username;
+  const check = validateUsername(raw);
+  const suggest = async (base) => {
+    try {
+      return await generateUniqueUsername(base, async (name) =>
+        Boolean(await User.exists({ username: name })),
+      );
+    } catch {
+      return undefined;
+    }
+  };
+  if (!check.valid) {
+    const fromText = normalizeUsername(raw);
+    const suggestion =
+      fromText.length > 0 ? await suggest(baseFromName(fromText)) : undefined;
+    return res.json({
+      success: true,
+      available: false,
+      reason: check.reason,
+      ...(suggestion ? { suggestion } : {}),
+    });
+  }
+  const owner = await User.findOne({ username: check.username })
+    .select("_id")
+    .lean();
+  const me = req.user || req.viewer;
+  const mine = owner && me && String(owner._id) === String(me._id);
+  if (!owner || mine) {
+    return res.json({ success: true, available: true });
+  }
+  const suggestion = await suggest(check.username);
+  return res.json({
+    success: true,
+    available: false,
+    reason: "This username is already taken",
+    ...(suggestion ? { suggestion } : {}),
+  });
+});
+
 const getCitiesByState = asyncHandler(async (req, res) => {
   const { state } = req.query;
 
@@ -2829,6 +3054,7 @@ const getScreenTimeSummary = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  checkUsernameAvailable,
   registerUser,
   loginUser,
   verifyOtp,

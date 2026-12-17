@@ -389,7 +389,16 @@ exports.deleteMyConsultant = async (req, res) => {
 exports.getMyActivity = async (req, res) => {
   try {
     const me = req.userId;
-    const [favs, bookings, incomingBookings, sessions] = await Promise.all([
+    // NEW: consultant ko aayi calls (Call history) — sirf card wale user ke liye kaam ka
+    const meId = isId(me) ? new mongoose.Types.ObjectId(String(me)) : null;
+    const [
+      favs,
+      bookings,
+      incomingBookings,
+      sessions,
+      receivedSessions,
+      receivedAgg,
+    ] = await Promise.all([
       ConsultantFavourite.find({ user: me }).select("consultant").lean(),
       ConsultantBooking.find({ user: me, status: "confirmed" })
         .sort({ dateKey: 1, time: 1 })
@@ -401,13 +410,48 @@ exports.getMyActivity = async (req, res) => {
         .sort({ createdAt: -1 })
         .limit(50)
         .lean(),
+      ConsultantSession.find({ consultantUser: me, kind: "call" })
+        .populate("user", "fullName profilePicture")
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean(),
+      meId
+        ? ConsultantSession.aggregate([
+            { $match: { consultantUser: meId, kind: "call" } },
+            {
+              $group: {
+                _id: null,
+                count: { $sum: 1 },
+                seconds: { $sum: "$usedSeconds" },
+                ratingSum: { $sum: { $ifNull: ["$rating", 0] } },
+                ratingCount: {
+                  $sum: { $cond: [{ $gt: ["$rating", 0] }, 1, 0] },
+                },
+              },
+            },
+          ])
+        : [],
     ]);
+    const agg = receivedAgg[0] || {};
     res.status(200).json({
       success: true,
       favourites: favs.map((f) => String(f.consultant)),
       bookings,
       incomingBookings,
       sessions,
+      // NEW: Call history (consultant side) — purane fields waise hi
+      receivedSessions: receivedSessions.map((s) => ({
+        ...s,
+        user: userView(s.user) || (s.user ? { _id: s.user } : null),
+      })),
+      receivedStats: {
+        count: agg.count || 0,
+        seconds: agg.seconds || 0,
+        ratingCount: agg.ratingCount || 0,
+        avgRating: agg.ratingCount
+          ? Math.round((agg.ratingSum / agg.ratingCount) * 10) / 10
+          : 0,
+      },
     });
   } catch (error) {
     serverError(res, "Consultant Activity Error", error);

@@ -18,6 +18,22 @@ const fs = require("fs");
 const { default: axios } = require("axios");
 const sharp = require("sharp");
 const { toMemberAddress } = require("../../helpers/locationHelper");
+const memoCache = require("../../utils/memoCache");
+
+// ⚡ PERF: list screens (Sangh / Veer Sena / level-wise) ko har sangh ka sirf
+// naam, level, type, location aur officeBearers chahiye. Ye bhaari arrays
+// ?slim=1 par nahi bheje jaate (har member + payment ka data MBs me jata tha).
+const SANGH_SLIM_EXCLUDE = [
+  "members",
+  "honoraryMembers",
+  "receivedPayments",
+  "panches",
+  "sanghTeams",
+  "followers",
+  "stories",
+  "posts",
+];
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Helper Functions
 const formatFullName = (firstName, lastName) => {
@@ -654,38 +670,83 @@ const getAllSangh = asyncHandler(async (req, res) => {
 const getAllSanghs = asyncHandler(async (req, res) => {
   try {
     const { query, level, sanghType, state, district, city } = req.query;
+    const isSlim = req.query.slim === "1" || req.query.slim === "true";
 
     // Base criteria — optional direct filters (sab optional, na aaye to ignore)
     const searchCriteria = {};
 
     if (level) searchCriteria.level = level;
     if (sanghType) searchCriteria.sanghType = sanghType;
-    if (state) searchCriteria["location.state"] = new RegExp(`^${state}$`, "i");
+    if (state)
+      searchCriteria["location.state"] = new RegExp(
+        `^${escapeRegex(state)}$`,
+        "i",
+      );
     if (district)
-      searchCriteria["location.district"] = new RegExp(`^${district}$`, "i");
-    if (city) searchCriteria["location.city"] = new RegExp(`^${city}$`, "i");
+      searchCriteria["location.district"] = new RegExp(
+        `^${escapeRegex(district)}$`,
+        "i",
+      );
+    if (city)
+      searchCriteria["location.city"] = new RegExp(
+        `^${escapeRegex(city)}$`,
+        "i",
+      );
 
     // Text search (jaisa pehle tha) — par ab location keys SAHI tarike se
     if (query) {
+      const q = escapeRegex(query);
       searchCriteria.$or = [
-        { name: { $regex: query, $options: "i" } },
-        { "location.country": { $regex: query, $options: "i" } },
-        { "location.state": { $regex: query, $options: "i" } },
-        { "location.district": { $regex: query, $options: "i" } },
-        { "location.city": { $regex: query, $options: "i" } },
-        { "location.area": { $regex: query, $options: "i" } },
+        { name: { $regex: q, $options: "i" } },
+        { "location.country": { $regex: q, $options: "i" } },
+        { "location.state": { $regex: q, $options: "i" } },
+        { "location.district": { $regex: q, $options: "i" } },
+        { "location.city": { $regex: q, $options: "i" } },
+        { "location.area": { $regex: q, $options: "i" } },
       ];
     }
 
-    // .lean() -> plain JS objects, Mongoose overhead nahi -> fast & light
-    const sanghs = await HierarchicalSangh.find(searchCriteria).lean();
+    let sanghs;
+    if (isSlim) {
+      // ⚡ slim: bhaari arrays bahar, sirf member count. 60s cache — sab users
+      // ke liye same list hai; koi sangh write hote hi cache saaf (route me).
+      const cacheKey =
+        "sanghs:all:" +
+        JSON.stringify({ query, level, sanghType, state, district, city });
+      sanghs = await memoCache.remember(cacheKey, 60 * 1000, async () => {
+        const projection = {};
+        SANGH_SLIM_EXCLUDE.forEach((f) => (projection[f] = 0));
+        const rows = await HierarchicalSangh.aggregate([
+          { $match: searchCriteria },
+          {
+            $addFields: {
+              totalMembers: { $size: { $ifNull: ["$members", []] } },
+              totalFollowers: { $size: { $ifNull: ["$followers", []] } },
+            },
+          },
+          { $project: projection },
+        ]);
+        rows.forEach((sangh) => {
+          (sangh.officeBearers || []).forEach((bearer) => {
+            if (bearer.photo) bearer.photo = convertS3UrlToCDN(bearer.photo);
+          });
+        });
+        return rows;
+      });
+      // cached array ko sort se mutate na karein
+      sanghs = sanghs.slice();
+    } else {
+      // .lean() -> plain JS objects, Mongoose overhead nahi -> fast & light
+      sanghs = await HierarchicalSangh.find(searchCriteria).lean();
+    }
 
     if (!sanghs.length) {
       return errorResponse(res, "No Sangh found", 404);
     }
 
     // Convert S3 URLs to CDN URLs for each officeBearer's photo (SAME as before)
-    sanghs.forEach((sangh) => {
+    // (slim rows cache me pehle hi convert ho chuke hain)
+    if (!isSlim) sanghs.forEach((sangh) => {
       if (sangh.officeBearers && sangh.officeBearers.length > 0) {
         sangh.officeBearers.forEach((bearer) => {
           if (bearer.photo) {
@@ -696,7 +757,7 @@ const getAllSanghs = asyncHandler(async (req, res) => {
     });
 
     // Sort the Sanghs to bring matching results first (SAME as before)
-    sanghs.sort((a, b) => {
+    if (query) sanghs.sort((a, b) => {
       const queryLower = query ? query.toLowerCase() : "";
 
       const aMatch =

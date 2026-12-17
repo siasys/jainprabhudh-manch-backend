@@ -108,6 +108,7 @@ const panchangRoutes = require("./routes/Panchang/PanchangRoute");
 
 const jainItihasRoutes = require("./routes/jainItihasRoutes");
 const storyRoutes = require("./routes/SocialMediaRoutes/storyRoutes");
+const searchRoutes = require("./routes/searchRoutes"); // ✅ NEW (2.2.0): Explore search
 const notificationRoutes = require("./routes/SocialMediaRoutes/notificationRoutes");
 const govtYojanaRoutes = require("./routes/govtYojanaRoutes");
 const hierarchicalSanghRoutes = require("./routes/SanghRoutes/hierarchicalSanghRoute");
@@ -253,6 +254,7 @@ app.use("/api/friendship", authMiddleware, friendshipRoutes);
 app.use("/api/posts", postRoutes);
 app.use("/api/share", shareRoutes); // ✅ NEW: public share page + link preview meta
 app.use("/api/stories", storyRoutes);
+app.use("/api/search", authMiddleware, searchRoutes); // ✅ NEW (2.2.0)
 app.use("/api/notification", authMiddleware, notificationRoutes);
 app.use("/api/messages", authMiddleware, messageRoutes);
 app.use("/api/group", authMiddleware, groupChatRoutes);

@@ -219,6 +219,8 @@ notificationSchema.post("save", async function (doc) {
         notifId: doc._id ? doc._id.toString() : "",
         postId: doc.postId ? doc.postId.toString() : "",
         storyId: doc.storyId ? doc.storyId.toString() : "",
+        // fix round: lets the app open exactly this story item from the push
+        mediaId: doc.mediaId ? doc.mediaId.toString() : "",
         jobId: doc.jobId ? doc.jobId.toString() : "",
         freelancerId: doc.freelancerId ? doc.freelancerId.toString() : "",
         sadhuId: doc.sadhuId ? doc.sadhuId.toString() : "",

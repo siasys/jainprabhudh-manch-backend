@@ -794,5 +794,18 @@ hierarchicalSanghSchema.index({ district: 1 });
 hierarchicalSanghSchema.index({ city: 1 });
 // Compound indexes for location-based queries
 hierarchicalSanghSchema.index({ state: 1, district: 1, city: 1 });
+// ⚡ PERF: upar wale state/district/city indexes top-level fields par the jo
+// schema me hain hi nahi (asli fields location.* hain) — isliye kabhi use nahi
+// hote the. Asli query shapes ke hisaab se indexes:
+hierarchicalSanghSchema.index({
+  level: 1,
+  sanghType: 1,
+  "location.state": 1,
+  "location.district": 1,
+});
+hierarchicalSanghSchema.index({ "location.district": 1, level: 1 });
+hierarchicalSanghSchema.index({ parentSangh: 1, status: 1 }); // getHierarchy children
+hierarchicalSanghSchema.index({ "members.userId": 1 }); // "kis sangh ka member hai"
+hierarchicalSanghSchema.index({ "officeBearers.userId": 1 });
 
 module.exports = mongoose.model("HierarchicalSangh", hierarchicalSanghSchema);

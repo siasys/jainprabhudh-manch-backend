@@ -14,54 +14,78 @@ const {
 const Sangh = () => mongoose.model("HierarchicalSangh");
 const JainAadhar = () => mongoose.model("JainAadhar");
 
-/** Ek din ka range: [aaj 00:00:00, kal 00:00:00) */
+// ── IST DATE HELPERS (2026-12-17 accuracy fix) ─────────────────────────
+// Pehle saare din/mahine/saal SERVER ke local timezone me bante the, jabki
+// cron Asia/Kolkata me chalta hai. Server UTC par ho to:
+//   - 1 tareekh 00:05 IST wala monthly cron = pichle mahine ki aakhri tareekh
+//     18:35 UTC → getPreviousMonth() ek mahina AUR peeche chala jaata tha
+//   - din ka range 05:30 IST se 05:30 IST banta tha (raat ke points galat din me)
+// Ab sab kuch IST (UTC+05:30, no DST) me fix hai — server ka TZ kuch bhi ho.
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+/** Kisi bhi Date ke IST wale year / month(1-12) / day */
+const istParts = (date = new Date()) => {
+  const d = new Date(new Date(date).getTime() + IST_OFFSET_MS);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+  };
+};
+
+/** IST ki given tareekh ka 00:00 (as a real Date). Overflow (day 32 etc.) safe. */
+const istMidnight = (year, month /* 1-12 */, day) =>
+  new Date(Date.UTC(year, month - 1, day) - IST_OFFSET_MS);
+
+/** Ek din ka range (IST): [aaj 00:00, kal 00:00) */
 const getDayRange = (date = new Date()) => {
-  const start = new Date(date);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(start);
-  end.setDate(end.getDate() + 1);
-  return { start, end };
+  const p = istParts(date);
+  return {
+    start: istMidnight(p.year, p.month, p.day),
+    end: istMidnight(p.year, p.month, p.day + 1),
+  };
 };
 
-/** Ek mahine ka range: [1 tareekh 00:00, agle mahine 1 tareekh 00:00) */
-const getMonthRange = (year, month /* 1-12 */) => {
-  const start = new Date(year, month - 1, 1, 0, 0, 0, 0);
-  const end = new Date(year, month, 1, 0, 0, 0, 0);
-  return { start, end };
-};
+/** Ek mahine ka range (IST): [1 tareekh 00:00, agle mahine 1 tareekh 00:00) */
+const getMonthRange = (year, month /* 1-12 */) => ({
+  start: istMidnight(year, month, 1),
+  end: istMidnight(year, month + 1, 1),
+});
 
-/** Ek saal ka range: [1 Jan 00:00, agle saal 1 Jan 00:00) */
-const getYearRange = (year) => {
-  const start = new Date(year, 0, 1, 0, 0, 0, 0);
-  const end = new Date(year + 1, 0, 1, 0, 0, 0, 0);
-  return { start, end };
-};
+/** Ek saal ka range (IST): [1 Jan 00:00, agle saal 1 Jan 00:00) */
+const getYearRange = (year) => ({
+  start: istMidnight(year, 1, 1),
+  end: istMidnight(year + 1, 1, 1),
+});
 
 /** Kal ki date (daily cron raat 12 baje chalta hai → pichla din count karo) */
-const getYesterday = (from = new Date()) => {
-  const d = new Date(from);
-  d.setDate(d.getDate() - 1);
-  return d;
-};
+const getYesterday = (from = new Date()) =>
+  new Date(new Date(from).getTime() - 24 * 60 * 60 * 1000);
 
-/** Pichla mahina { year, month } */
+/** Pichla mahina { year, month } — IST calendar ke hisaab se */
 const getPreviousMonth = (from = new Date()) => {
-  const d = new Date(from);
-  d.setDate(1);
-  d.setMonth(d.getMonth() - 1);
-  return { year: d.getFullYear(), month: d.getMonth() + 1 };
+  const p = istParts(from);
+  return p.month === 1
+    ? { year: p.year - 1, month: 12 }
+    : { year: p.year, month: p.month - 1 };
 };
 
-/** periodKey banao: daily "2026-07-13" | monthly "2026-07" | yearly "2026" */
+/** Abhi IST me kaunsa saal chal raha hai */
+const getCurrentYear = (from = new Date()) => istParts(from).year;
+
+/** periodKey banao (IST): daily "2026-07-13" | monthly "2026-07" | yearly "2026" */
 const buildPeriodKey = (periodType, date) => {
-  const d = new Date(date);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
+  const p = istParts(date);
+  const y = p.year;
+  const m = String(p.month).padStart(2, "0");
+  const day = String(p.day).padStart(2, "0");
   if (periodType === "daily") return `${y}-${m}-${day}`;
   if (periodType === "monthly") return `${y}-${m}`;
   return `${y}`;
 };
+
+/** Monthly periodKey seedha year/month se (Date banane ki zaroorat nahi) */
+const monthKey = (year, month) => `${year}-${String(month).padStart(2, "0")}`;
 
 /**
  * Date range ke andar hai ya nahi.
@@ -80,7 +104,7 @@ const inRange = (date, start, end) => {
  * 5 tareekh ka pura din allowed → 6 tareekh 00:00 par band.
  */
 const isFormWindowOpen = (now = new Date()) => {
-  const day = now.getDate();
+  const day = istParts(now).day;
   return day >= FORM_WINDOW.startDay && day <= FORM_WINDOW.endDay;
 };
 
@@ -120,10 +144,28 @@ const computeAutoCounts = async (sangh, start, end) => {
   ).length;
 
   // ── 4. Shravak card — JainAadhar approved, reviewingSanghId = mera ──
+  // ACCURACY FIX: card jis din APPROVE hua us period me gino (pehle apply ki
+  // date dekhte the — mahine ke aakhir me apply hua aur agle mahine approve
+  // hua to point galat mahine me jaata tha, ya approve hone se pehle wala
+  // mahina lock ho chuka hone se point gayab ho jaata tha).
+  // reviewHistory me "approved" entry na ho (purane records) → createdAt.
   const shravakCard = await JainAadhar().countDocuments({
     reviewingSanghId: sanghId,
     status: "approved",
-    createdAt: { $gte: start, $lt: end },
+    $or: [
+      {
+        reviewHistory: {
+          $elemMatch: {
+            action: "approved",
+            timestamp: { $gte: start, $lt: end },
+          },
+        },
+      },
+      {
+        "reviewHistory.action": { $ne: "approved" },
+        createdAt: { $gte: start, $lt: end },
+      },
+    ],
   });
 
   // ── 5. Panch create — veerSena ko panch ka score NAHI milta ──
@@ -292,7 +334,7 @@ const upsertSelfScore = async ({
     0,
   );
 
-  const d = new Date(periodStart);
+  const p = istParts(periodStart); // IST calendar (server TZ se independent)
 
   return SanghScore.findOneAndUpdate(
     { sanghId: sangh._id, periodType, periodKey },
@@ -306,9 +348,9 @@ const upsertSelfScore = async ({
         periodKey,
         periodStart,
         periodEnd,
-        day: periodType === "daily" ? d.getDate() : undefined,
-        month: periodType !== "yearly" ? d.getMonth() + 1 : undefined,
-        year: d.getFullYear(),
+        day: periodType === "daily" ? p.day : undefined,
+        month: periodType !== "yearly" ? p.month : undefined,
+        year: p.year,
         counts,
         breakdown,
         selfScore,
@@ -396,9 +438,13 @@ const runScoreForPeriod = async (periodType, start, end, opts = {}) => {
       // Auto points bhi nahi milenge. Counts phir bhi save karte hain taaki
       // president ko dikhe ki usne kya kamaya HOTA agar form bharta.
       const formFilled = Object.keys(manual).length > 0;
-      const formMissed = requireForm && !formFilled;
+      const formNotFilled = requireForm && !formFilled;
+      // FIX: 1-5 tareekh (window khuli) me form abhi bhara ja sakta hai — tab
+      // score 0 rahega lekin "formMissed" flag nahi lagega (pehle 1 tareekh
+      // ke cron se hi "Form was not submitted" dikhne lagta tha).
+      const formMissed = formNotFilled && !isFormWindowOpen(new Date());
 
-      if (formMissed) {
+      if (formNotFilled) {
         selfScore = 0;
         breakdown = Object.keys(breakdown).reduce((acc, k) => {
           acc[k] = 0;
@@ -408,7 +454,7 @@ const runScoreForPeriod = async (periodType, start, end, opts = {}) => {
 
       // upar walon ko kitna jayega (form miss → kuch nahi jayega)
       const ancestors = await getAncestors(sangh);
-      const distributedTo = formMissed
+      const distributedTo = formNotFilled
         ? []
         : buildDistribution(selfScore, ancestors);
 
@@ -495,15 +541,16 @@ const runScoreForPeriod = async (periodType, start, end, opts = {}) => {
       // hi nahi — ab received points ke liye record bana do
       if (skipZero) {
         const meta = receiverMeta[toSanghId] || {};
+        const sp = istParts(start);
         update.$setOnInsert = {
           sanghName: meta.name,
           level: meta.level,
           sanghType: meta.sanghType || "main",
           periodStart: start,
           periodEnd: end,
-          day: start.getDate(),
-          month: start.getMonth() + 1,
-          year: start.getFullYear(),
+          day: sp.day,
+          month: sp.month,
+          year: sp.year,
           selfScore: 0,
           source: "auto",
         };
@@ -598,7 +645,7 @@ const runMonthlyScore = async (year = null, month = null) => {
  * YEARLY — 31 December raat 12 par pure saal ka score.
  */
 const runYearlyScore = async (year = null) => {
-  const y = year || new Date().getFullYear();
+  const y = year || getCurrentYear();
   console.log(`[scoreService] YEARLY score chalu — ${y}`);
   return aggregateYearlyFromMonthly(y);
 };
@@ -721,7 +768,7 @@ const aggregateYearlyFromMonthly = async (year) => {
  * Ye SanghScore ke monthly records se aata hai (jahan form ne save kiya tha).
  */
 const collectManualDataForMonth = async (year, month) => {
-  const periodKey = buildPeriodKey("monthly", new Date(year, month - 1, 1));
+  const periodKey = monthKey(year, month);
 
   const docs = await SanghScore.find({
     periodType: "monthly",
@@ -851,7 +898,7 @@ const saveMonthlyManualData = async ({
   if (!isLevelScored(sangh.level)) {
     throw new Error("Scoring is not applicable for foundation level sangh");
   }
-  const periodKey = buildPeriodKey("monthly", new Date(year, month - 1, 1));
+  const periodKey = monthKey(year, month);
 
   // lock check — 5 tareekh ke baad edit nahi
   const existing = await SanghScore.findOne({
@@ -908,6 +955,9 @@ const saveMonthlyManualData = async ({
     extra: {
       formSubmitted: true,
       formSubmittedAt: new Date(),
+      // FIX: form aa gaya → "missed" flag hatao (pehle 1 tareekh ke cron ka
+      // lagaya flag rehta tha aur UI "Form was not submitted" dikhata tha)
+      formMissed: false,
       reportId,
     },
   });
@@ -948,12 +998,68 @@ const refreshReceivedForPeriod = async (periodType, periodKey) => {
     }
   }
 
+  // ACCURACY FIX: upar wale sangh ka is period ka apna record na ho (jaise
+  // yearly me jis district ne khud koi form nahi bhara) to uske received
+  // points pehle chupchaap gayab ho jaate the (update bina upsert ke).
+  // Ab record bana dete hain taaki niche walon ka diya hissa use mile.
+  const periodRange = (() => {
+    if (periodType === "yearly") return getYearRange(parseInt(periodKey, 10));
+    if (periodType === "monthly") {
+      const [yy, mm] = periodKey.split("-").map((n) => parseInt(n, 10));
+      return getMonthRange(yy, mm);
+    }
+    const [yy, mm, dd] = periodKey.split("-").map((n) => parseInt(n, 10));
+    return {
+      start: istMidnight(yy, mm, dd),
+      end: istMidnight(yy, mm, dd + 1),
+    };
+  })();
+  const sp = istParts(periodRange.start);
+
   for (const [toSanghId, fromList] of Object.entries(grouped)) {
-    const receivedScore = fromList.reduce((s, f) => s + (f.points || 0), 0);
-    await SanghScore.findOneAndUpdate(
-      { sanghId: toSanghId, periodType, periodKey },
-      { $set: { receivedScore, receivedFrom: fromList } },
-    );
+    try {
+      const receivedScore = fromList.reduce((s, f) => s + (f.points || 0), 0);
+      const exists = await SanghScore.exists({
+        sanghId: toSanghId,
+        periodType,
+        periodKey,
+      });
+      const update = { $set: { receivedScore, receivedFrom: fromList } };
+      const options = {};
+      if (!exists) {
+        const meta = await Sangh()
+          .findById(toSanghId)
+          .select("name level sanghType")
+          .lean();
+        if (!meta || !isLevelScored(meta.level)) continue;
+        update.$setOnInsert = {
+          sanghName: meta.name,
+          level: meta.level,
+          sanghType: meta.sanghType || "main",
+          periodStart: periodRange.start,
+          periodEnd: periodRange.end,
+          day: periodType === "daily" ? sp.day : undefined,
+          month: periodType !== "yearly" ? sp.month : undefined,
+          year: sp.year,
+          selfScore: 0,
+          source: "recalc",
+          // monthly: khud ka form nahi bhara, sirf received mila hai
+          ...(periodType === "monthly" ? { formSubmitted: false } : {}),
+        };
+        options.upsert = true;
+        options.setDefaultsOnInsert = true;
+      }
+      await SanghScore.findOneAndUpdate(
+        { sanghId: toSanghId, periodType, periodKey },
+        update,
+        options,
+      );
+    } catch (err) {
+      console.error(
+        `[scoreService] refreshReceived fail — sangh ${toSanghId}:`,
+        err.message,
+      );
+    }
   }
 
   // totalScore sync
@@ -976,7 +1082,7 @@ const lockMonthlyReports = async (year = null, month = null) => {
     y = prev.year;
     m = prev.month;
   }
-  const periodKey = buildPeriodKey("monthly", new Date(y, m - 1, 1));
+  const periodKey = monthKey(y, m);
 
   // ── RULE: jinhone form NAHI bhara → score 0, distribution 0, missed mark ──
   const missed = await SanghScore.updateMany(
@@ -1018,7 +1124,10 @@ module.exports = {
   getYearRange,
   getYesterday,
   getPreviousMonth,
+  getCurrentYear,
   buildPeriodKey,
+  monthKey,
+  istParts,
   isFormWindowOpen,
 
   // core

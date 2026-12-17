@@ -24,9 +24,9 @@ const GUEST_COMMENT_LIMIT = 3;
 // isPrivate: agar userModel me private account ka field hai to use hoga,
 // nahi hai to undefined rahega aur koi asar nahi padega.
 const USER_FIELDS =
-  "firstName lastName fullName profilePicture accountType accountStatus businessName sadhuName tirthName isPrivate";
+  "firstName lastName fullName profilePicture accountType accountStatus businessName sadhuName tirthName isPrivate username jainAadharStatus";
 const COMMENT_USER_FIELDS =
-  "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName";
+  "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus";
 
 // ─────────────────────────────────────────────
 // Helpers
@@ -68,6 +68,8 @@ const buildAuthor = (post) => {
     _id: post.user?._id,
     name: getDisplayName(post.user),
     profilePicture: post.user?.profilePicture || null,
+    username: post.user?.username || null,
+    jainAadharStatus: post.user?.jainAadharStatus || null,
     accountType: post.user?.accountType || "user",
     isSangh: false,
   };
@@ -223,6 +225,8 @@ const getPublicPost = asyncHandler(async (req, res) => {
             _id: c.user?._id || null,
             name: getDisplayName(c.user),
             profilePicture: c.user?.profilePicture || null,
+            username: c.user?.username || null,
+            jainAadharStatus: c.user?.jainAadharStatus || null,
           },
         })),
         hasMoreComments: commentsToSend.length < visibleComments.length,
@@ -301,7 +305,7 @@ const getShareMeta = asyncHandler(async (req, res) => {
 //  3. Phir popular posts: pichle 30 din, score = likes + comments×2 + shares×3,
 //     top 100 me se random (list 10 min cache me rehti hai)
 //  4. Login wale ke liye popular khatam → nayi posts (latest)
-//  5. Guest ko max 12 posts, phir loginRequired
+//  5. Guest ko bhi login wale jitni (150) posts — scroll par login popup nahi (web)
 //  6. Sirf public: private / band account / hidden / scheduled nahi
 // ─────────────────────────────────────────────
 const MORE_PAGE_SIZE = 10;
@@ -344,6 +348,7 @@ const getPopularPool = async (reel) => {
         $match: {
           ...moreTypeMatch(reel),
           isHidden: { $ne: true },
+          visibility: { $in: [null, "public"] }, // ✅ NEW: public only (shared cache)
           ...(since ? { createdAt: { $gte: since } } : {}),
         },
       },
@@ -511,11 +516,12 @@ const getMorePosts = asyncHandler(async (req, res) => {
   const shownCount = exclude.size;
   exclude.add(postId.toString());
 
-  const maxTotal = isLoggedIn ? MORE_MAX_TOTAL : MORE_GUEST_LIMIT;
+  // ✅ CHANGE: guest ki 12 wali hadd hata di — dono ke liye MORE_MAX_TOTAL
+  const maxTotal = MORE_MAX_TOTAL;
   if (shownCount >= maxTotal) {
     return res.status(200).json({
       success: true,
-      data: { posts: [], hasMore: false, loginRequired: !isLoggedIn },
+      data: { posts: [], hasMore: false, loginRequired: false },
     });
   }
   const pageSize = Math.min(limit, maxTotal - shownCount);
@@ -557,8 +563,8 @@ const getMorePosts = asyncHandler(async (req, res) => {
   const pool = await getPopularPool(reel);
   pushIds(shuffle(pool));
 
-  // 3) Login wale ke liye popular khatam → latest posts
-  if (isLoggedIn && candidates.length < want) {
+  // 3) Popular khatam → latest posts (✅ ab guest ke liye bhi, taaki scroll na ruke)
+  if (candidates.length < want) {
     const recent = await Post.find({
       _id: { $nin: notIn() },
       ...moreTypeMatch(reel),
@@ -581,7 +587,7 @@ const getMorePosts = asyncHandler(async (req, res) => {
     data: {
       posts,
       hasMore: posts.length > 0 && posts.length >= pageSize && total < maxTotal,
-      loginRequired: !isLoggedIn && total >= MORE_GUEST_LIMIT,
+      loginRequired: false, // ✅ scroll par login nahi maangte
     },
   });
 });
