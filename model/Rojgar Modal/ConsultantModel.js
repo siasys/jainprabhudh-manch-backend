@@ -1,6 +1,7 @@
 // model/Rojgar Modal/ConsultantModels.js
 // NEW: Consultant module (Employment) ke saare models ek file me.
-// Payment abhi band hai — har booking / session "free_test" ke saath save hota hai.
+// Video call ab Razorpay se paid hai (ConsultantPayment). Purane record "free_test" hi rehte hai.
+
 const mongoose = require("mongoose");
 const { Schema } = mongoose;
 const ObjectId = Schema.Types.ObjectId;
@@ -8,6 +9,25 @@ const ObjectId = Schema.Types.ObjectId;
 // Model names "Rojgar..." rakhe hai taaki project ke kisi aur model se naam na takraye
 const model = (name, schema) =>
   mongoose.models[name] || mongoose.model(name, schema);
+
+// ---------- NEW: Bank details (payout) — account number encrypted, list / profile me kabhi nahi jata ----------
+const bankSchema = new Schema(
+  {
+    holderName: { type: String, trim: true, maxlength: 80, default: "" },
+    bankName: { type: String, trim: true, maxlength: 80, default: "" },
+    ifsc: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: 11,
+      default: "",
+    },
+    accountLast4: { type: String, maxlength: 4, default: "" }, // sirf dikhane ke liye (XXXX1234)
+    accountEnc: { type: String, default: "" }, // AES-256-GCM (BANK_DETAILS_SECRET)
+    updatedAt: { type: Date, default: null },
+  },
+  { _id: false },
+);
 
 // ---------- Consultant card (ek user = ek card) ----------
 const consultantSchema = new Schema(
@@ -40,6 +60,8 @@ const consultantSchema = new Schema(
     ratingAvg: { type: Number, default: 0 },
     ratingCount: { type: Number, default: 0 },
     completedCalls: { type: Number, default: 0 },
+    // NEW: payout ke liye bank details — select:false (public list me nahi aate)
+    bankDetails: { type: bankSchema, select: false, default: undefined },
   },
   { timestamps: true },
 );
@@ -68,7 +90,7 @@ const bookingSchema = new Schema(
     packageLabel: { type: String, default: "" },
     minutes: { type: Number, required: true },
     price: { type: Number, default: 0 }, // sirf dikhane ke liye (payment coming soon)
-    platformFee: { type: Number, default: 0 }, // NEW: 25% platform fee (customer deta hai)
+    platformFee: { type: Number, default: 0 }, // NEW: 25% platform fee (price ke andar se)
     paymentStatus: { type: String, default: "free_test" },
     reminder: { type: Boolean, default: true },
     status: {
@@ -109,6 +131,8 @@ const sessionSchema = new Schema(
     price: { type: Number, default: 0 },
     platformFee: { type: Number, default: 0 }, // NEW
     paymentStatus: { type: String, default: "free_test" },
+    // NEW: Razorpay payment (paid call ka record)
+    payment: { type: ObjectId, ref: "RojgarConsultantPayment", default: null },
     rating: { type: Number, min: 1, max: 5 },
   },
   { timestamps: true },
@@ -171,6 +195,56 @@ const callRequestSchema = new Schema(
   { timestamps: true },
 );
 
+// ---------- NEW: Payment (Razorpay) — video call + call extension ----------
+// Amount server khud nikalta hai. KEY_SECRET sirf backend .env me.
+const paymentSchema = new Schema(
+  {
+    user: { type: ObjectId, ref: "User", required: true, index: true },
+    consultant: { type: ObjectId, ref: "RojgarConsultant", required: true },
+    consultantUser: { type: ObjectId, ref: "User", required: true },
+    kind: { type: String, enum: ["call", "extension"], default: "call" },
+    booking: { type: ObjectId, ref: "RojgarConsultantBooking", default: null },
+    packageId: { type: String, default: "" },
+    packageLabel: { type: String, default: "" },
+    minutes: { type: Number, required: true },
+    price: { type: Number, required: true }, // consultant ka price (customer yahi deta hai)
+    platformFee: { type: Number, default: 0 }, // UPDATED: 25% — price ke andar se katta hai
+    amount: { type: Number, required: true }, // customer ne diya (₹) = price
+    consultantShare: { type: Number, default: 0 }, // NEW: consultant ko milega = price - 25%
+    currency: { type: String, default: "INR" },
+    orderId: { type: String, required: true, unique: true },
+    paymentId: { type: String, default: "" },
+    method: { type: String, default: "" },
+    status: {
+      type: String,
+      enum: [
+        "created", // order bana, pay nahi hua
+        "paid", // verify ho gaya
+        "used", // call / extension me lag gaya
+        "refunding",
+        "refunded",
+        "refund_failed",
+        "failed",
+      ],
+      default: "created",
+      index: true,
+    },
+    room: { type: String, default: "" }, // ConsultantCall _id
+    callRequest: { type: ObjectId, default: null, index: true },
+    session: { type: ObjectId, ref: "RojgarConsultantSession", default: null },
+    usedAt: { type: Date, default: null },
+    acceptedAt: { type: Date, default: null },
+    startedAt: { type: Date, default: null }, // call connect hui — ab refund nahi
+    refundId: { type: String, default: "" },
+    refundedAt: { type: Date, default: null },
+    refundReason: { type: String, default: "" },
+    refundError: { type: String, default: "" },
+  },
+  { timestamps: true },
+);
+paymentSchema.index({ room: 1, kind: 1 });
+paymentSchema.index({ status: 1, updatedAt: 1 });
+
 module.exports = {
   Consultant: model("RojgarConsultant", consultantSchema),
   ConsultantBooking: model("RojgarConsultantBooking", bookingSchema),
@@ -181,4 +255,6 @@ module.exports = {
     "RojgarConsultantCallRequest",
     callRequestSchema,
   ),
+  // NEW
+  ConsultantPayment: model("RojgarConsultantPayment", paymentSchema),
 };

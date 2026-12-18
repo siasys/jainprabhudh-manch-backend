@@ -146,6 +146,27 @@ router.patch(
   authMiddleware,
   consultant.updateBooking,
 );
+// NEW: Razorpay payment — "/consultants/pay/..." ko "/consultants/:id..." se upar rakhna
+router.post(
+  "/consultants/pay/extension-order",
+  authMiddleware,
+  consultant.createExtensionOrder,
+);
+router.post(
+  "/consultants/pay/verify",
+  authMiddleware,
+  consultant.verifyPayment,
+);
+router.post(
+  "/consultants/pay/:paymentId/release",
+  authMiddleware,
+  consultant.releasePayment,
+);
+router.post(
+  "/consultants/:id/pay/order",
+  authMiddleware,
+  consultant.createCallOrder,
+);
 router.patch(
   "/consultants/call-requests/:reqId",
   authMiddleware,

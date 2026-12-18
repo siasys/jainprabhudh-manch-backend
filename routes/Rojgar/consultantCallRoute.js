@@ -2,6 +2,14 @@ const express = require("express");
 const mongoose = require("mongoose");
 const Call = require("../../model/Rojgar Modal/ConsultantCallModel");
 const { authMiddleware } = require("../../middlewares/authMiddlewares");
+// NEW: extension ka payment (Razorpay)
+const {
+  ConsultantPayment,
+} = require("../../model/Rojgar Modal/ConsultantModel");
+const {
+  paymentRequired,
+  refundPayment,
+} = require("../../utils/consultantPayments");
 const router = express.Router();
 router.use((req, res, next) =>
   process.env.CONSULTANT_CALL_TEST_ENABLED === "true"
@@ -178,33 +186,72 @@ router.post(
         },
       },
     );
+    // NEW: call connect ho gayi — ab is call ka payment refund nahi hoga
+    await ConsultantPayment.updateMany(
+      { room: String(room._id), kind: "call", startedAt: null },
+      { $set: { startedAt: new Date() } },
+    ).catch(() => {});
     res.json({ ok: true });
   }),
 );
-// NEW: call extension — sirf customer (host) live call me 5 min badha sakta hai, total 60 min tak.
-// Dono taraf ka timer GET /:id ke "minutes" se apne aap badh jata hai. Payment abhi free test.
+// NEW: call extension — sirf customer (host) live call me badha sakta hai, total 60 min tak.
+// Dono taraf ka timer GET /:id ke "minutes" se apne aap badh jata hai.
+// UPDATED: customer minutes chunta hai (5/10/15/20/30) aur pehle Razorpay payment (paymentId) hota hai.
 const EXTEND_STEP = 5,
+  EXTEND_OPTIONS = [5, 10, 15, 20, 30],
   MAX_EXTEND = 60;
 router.post(
   "/:id/extend",
   valid,
   wrap(async (req, res) => {
     const add = Number(req.body?.minutes) || EXTEND_STEP;
-    if (add !== EXTEND_STEP)
+    if (!EXTEND_OPTIONS.includes(add))
       return res.status(400).json({ message: "Invalid extension" });
+    // NEW: paid extension — payment isi room, isi user, utne hi minute ka ho
+    let payment = null;
+    if (paymentRequired()) {
+      const paymentId = String(req.body?.paymentId || "");
+      if (mongoose.isValidObjectId(paymentId))
+        payment = await ConsultantPayment.findOneAndUpdate(
+          {
+            _id: paymentId,
+            user: req.callUser,
+            kind: "extension",
+            room: String(req.params.id),
+            minutes: add,
+            status: "paid",
+          },
+          { $set: { status: "used", usedAt: new Date() } },
+          { new: true },
+        );
+      if (!payment)
+        return res
+          .status(402)
+          .json({ message: "Please complete the extension payment first" });
+    }
+    // time nahi badha to extension ka paisa wapas
+    const refuse = async (status, message) => {
+      if (payment)
+        await refundPayment(payment._id, "Extension was not applied").catch(
+          () => {},
+        );
+      return res.status(status).json({
+        message: payment
+          ? `${message}. Your payment will be refunded.`
+          : message,
+      });
+    };
     const room = await Call.findOne({
       _id: req.params.id,
       host: req.callUser,
       ...active(),
       startedAt: { $ne: null },
     });
-    if (!room) return res.status(409).json({ message: "Call is not live" });
+    if (!room) return refuse(409, "Call is not live");
     if (Date.now() >= +room.startedAt + room.minutes * 60000)
-      return res.status(409).json({ message: "Call time is over" });
+      return refuse(409, "Call time is over");
     if ((room.extendedMinutes || 0) + add > MAX_EXTEND)
-      return res
-        .status(409)
-        .json({ message: `You can extend up to ${MAX_EXTEND} minutes` });
+      return refuse(409, `You can extend up to ${MAX_EXTEND} minutes`);
     const minutes = room.minutes + add;
     const updated = await Call.findOneAndUpdate(
       { _id: room._id, minutes: room.minutes, endedAt: null },
@@ -217,7 +264,7 @@ router.post(
       },
       { new: true },
     );
-    if (!updated) return res.status(409).json({ message: "Please try again" });
+    if (!updated) return refuse(409, "Please try again");
     res.json({
       ok: true,
       minutes: updated.minutes,
