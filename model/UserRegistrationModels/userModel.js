@@ -94,6 +94,7 @@ const userSchema = new mongoose.Schema(
     resetPasswordCode: {
       code: String,
       expiresAt: Date,
+      attempts: Number, // galat OTP count (5 ke baad code band)
     },
     birthDate: {
       type: Date,
