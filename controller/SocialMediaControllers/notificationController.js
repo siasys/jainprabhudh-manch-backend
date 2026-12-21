@@ -2,6 +2,7 @@ const expressAsyncHandler = require("express-async-handler");
 const Notification = require("../../model/SocialMediaModels/notificationModel");
 const { getIo } = require("../../websocket/socket");
 const Block = require("../../model/Block User/Block");
+const Friendship = require("../../model/SocialMediaModels/friendshipModel");
 const Story = require("../../model/SocialMediaModels/storyModel");
 const Post = require("../../model/SocialMediaModels/postModel");
 const mongoose = require("mongoose");
@@ -132,7 +133,17 @@ exports.getNotifications = async (req, res) => {
       }
     });
 
-    const [storyDocs, mediaPostDocs, collabPostDocs] = await Promise.all([
+    // 2.2.6: follow status of each follow item in the same answer (the app
+    // asked once per person before: /friendship/status/:sender/:me).
+    const followSenderIds = [
+      ...new Set(
+        notifications
+          .filter((n) => n.type === "follow" && n.senderId && n.senderId._id)
+          .map((n) => String(n.senderId._id)),
+      ),
+    ];
+
+    const [storyDocs, mediaPostDocs, collabPostDocs, followDocs] = await Promise.all([
       storyIds.size
         ? Story.find({ _id: { $in: [...storyIds] } })
             .select("media")
@@ -160,7 +171,22 @@ exports.getNotifications = async (req, res) => {
               return [];
             })
         : [],
+      followSenderIds.length
+        ? Friendship.find({
+            follower: { $in: followSenderIds },
+            following: userId,
+          })
+            .select("follower followStatus")
+            .lean()
+            .catch((e) => {
+              console.error("Follow status fetch error:", e);
+              return null; // app then asks per person, as before
+            })
+        : [],
     ]);
+    const followMap = followDocs
+      ? new Map(followDocs.map((f) => [String(f.follower), f.followStatus]))
+      : null;
 
     const storyMap = new Map(storyDocs.map((s) => [String(s._id), s]));
     const mediaPostMap = new Map(mediaPostDocs.map((p) => [String(p._id), p]));
@@ -223,6 +249,12 @@ exports.getNotifications = async (req, res) => {
         } catch (e) {
           console.error("Collab status fetch error:", e);
         }
+      }
+
+      if (followMap && notif.type === "follow" && notif.senderId?._id) {
+        // same values /friendship/status gives ("none" when no record)
+        notif.senderFollowStatus =
+          followMap.get(String(notif.senderId._id)) || "none";
       }
 
       return notif;

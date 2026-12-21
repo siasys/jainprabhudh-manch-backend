@@ -153,6 +153,7 @@ const cartRoutes = require("./routes/VyaparRoutes/Cartroutes");
 const orderRoutes = require("./routes/VyaparRoutes/Orderroutes");
 const wishlistRoutes = require("./routes/VyaparRoutes/Wishlistroutes");
 const scoreRoutes = require("./routes/ScoreRoutes/scoreRoutes");
+const gameRoutes = require("./routes/GameRoutes/gameRoutes"); // mini games: points + leaderboard
 const tirthBookingRoutes = require("./routes/TirthRoutes/Tirthbookingroutes");
 const tirthBhojanRoutes = require("./routes/TirthRoutes/tirthBhojanRoutes");
 const tirthPujaRoutes = require("./routes/TirthRoutes/tirthPujaRoutes");
@@ -319,6 +320,8 @@ app.use("/api/applications", authMiddleware, panchApplicationRoutes);
 app.use("/api/panch-posts", authMiddleware, panchPostRoutes);
 app.use("/api/locations", locationRoutes);
 app.use("/api/inqury", inquiryRoutes);
+// mini games (before the /api catch-all router, which runs auth again)
+app.use("/api/games", authMiddleware, gameRoutes);
 app.use("/api", projectRoutes);
 app.use("/api/score", scoreRoutes);
 

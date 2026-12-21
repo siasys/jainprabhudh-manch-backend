@@ -22,3 +22,14 @@ test("only files under stories/ are removed from S3 (never post files)", () => {
   assert.deepEqual(plan.deleteIds, ["e"]);
   assert.deepEqual(plan.s3Keys, []);
 });
+
+test("2.2.6: past stories are kept forever unless STORY_KEEP_DAYS is set", async () => {
+  delete require.cache[require.resolve("../jobs/storyCleanupJob")];
+  const saved = process.env.STORY_KEEP_DAYS;
+  delete process.env.STORY_KEEP_DAYS;
+  const job = require("../jobs/storyCleanupJob");
+  assert.equal(job.ARCHIVE_DAYS, 0);
+  // the job returns before touching the database
+  await job.cleanupExpiredStories();
+  if (saved !== undefined) process.env.STORY_KEEP_DAYS = saved;
+});

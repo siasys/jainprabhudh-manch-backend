@@ -55,13 +55,75 @@ const {
 const router = express.Router();
 
 // Rate limiters
+// 2.2.7 build 80: this limiter existed but was never attached to /login.
+// Counts only FAILED attempts (a correct password never uses up the quota),
+// per phone number / email + IP, so one person guessing can't lock out others.
+const loginKey = (req) => {
+  const b = req.body || {};
+  const who = String(b.phoneNumber || b.email || "").replace(/\D/g, "").slice(-10) || String(b.email || "").toLowerCase();
+  return `${req.ip}|${who}`;
+};
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5, // 5 login attempts per 15 minutes
+  max: 10, // 10 failed attempts per number + IP per 15 minutes
+  skipSuccessfulRequests: true,
+  keyGenerator: loginKey,
+  standardHeaders: true,
+  legacyHeaders: false,
   message: {
     success: false,
     message: "Too many login attempts. Please try again later.",
   },
+});
+// Reset codes are 6 digits: limit guesses per number + IP the same way
+const resetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: loginKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many attempts. Please try again later." },
+});
+
+// H1 (security.md): OTP and reset codes. Keyed on the phone number or email
+// only (not the IP), so people sharing one mobile-network IP never block each
+// other, and a changing IP does not give an attacker more guesses.
+const whoKey = (req) => {
+  const b = req.body || {};
+  const digits = String(b.phoneNumber || "").replace(/\D/g, "").slice(-10);
+  const email = String(b.email || "").trim().toLowerCase();
+  return digits || email || `ip:${req.ip}`;
+};
+// Sending a code: at most 5 per number or email per 15 minutes (stops SMS/email bombing)
+const otpSendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  keyGenerator: whoKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many codes requested. Please wait 15 minutes and try again." },
+});
+// Checking a code: at most 10 wrong tries per number or email per 15 minutes
+const otpVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: whoKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many wrong codes. Please wait 15 minutes and try again." },
+});
+// Reset codes: on top of the number + IP limit, at most 30 wrong tries per
+// number per hour from all IPs together (a 6-digit code lives 30 minutes)
+const resetNumberLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 30,
+  skipSuccessfulRequests: true,
+  keyGenerator: whoKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many attempts. Please try again later." },
 });
 
 // const registerLimiter = rateLimit({
@@ -95,25 +157,25 @@ router.post(
   registerUser,
 );
 router.post("/register-user", registerFinalUser);
-router.post("/send-otp", sendOtp);
-router.post("/resend-otp", resendOtp);
-router.post("/verify-email-mobile-otp", verifyOtpMobileEmail);
-router.post("/verification-email", sendVerificationCode);
-router.post("/verify-email", verifyEmail);
-router.post("/verify-emails", verifyEmails);
-router.post("/resend-code", resendVerificationCode);
-router.post("/register-verify", verifyRegisterOtp);
-router.post("/verify-otp", verifyOtp);
+router.post("/send-otp", otpSendLimiter, sendOtp);
+router.post("/resend-otp", otpSendLimiter, resendOtp);
+router.post("/verify-email-mobile-otp", otpVerifyLimiter, verifyOtpMobileEmail);
+router.post("/verification-email", otpSendLimiter, sendVerificationCode);
+router.post("/verify-email", otpVerifyLimiter, verifyEmail);
+router.post("/verify-emails", otpVerifyLimiter, verifyEmails);
+router.post("/resend-code", otpSendLimiter, resendVerificationCode);
+router.post("/register-verify", otpVerifyLimiter, verifyRegisterOtp);
+router.post("/verify-otp", otpVerifyLimiter, verifyOtp);
 //router.get('/cities', getAllCities);
 router.get("/location", getCitiesByState);
 router.get("/location/multiple", getCitiesByMultipleStates);
 
 // Password reset
-router.post("/password-reset", requestPasswordResetMobile);
-router.post("/verify-reset-password", verifyResetPassword);
-router.post("/request-password-reset", requestPasswordReset);
-router.post("/reset-password", resetPassword);
-router.post("/login", loginUser);
+router.post("/password-reset", otpSendLimiter, requestPasswordResetMobile);
+router.post("/verify-reset-password", resetLimiter, resetNumberLimiter, verifyResetPassword);
+router.post("/request-password-reset", otpSendLimiter, requestPasswordReset);
+router.post("/reset-password", resetLimiter, resetNumberLimiter, resetPassword);
+router.post("/login", loginLimiter, loginUser);
 
 // ✅ NEW (2.2.0, item 38): username check — works with or without a token
 // (signup screens have no token yet). Must stay above "/:id".
@@ -132,6 +194,13 @@ router.get(
 // backend route
 
 router.use(authMiddleware);
+// 2.2.7 build 80: a malformed user id is a 400, not a server error (500)
+router.param("id", (req, res, next, value) => {
+  if (!require("mongoose").Types.ObjectId.isValid(String(value))) {
+    return res.status(400).json({ success: false, message: "Invalid user id" });
+  }
+  return next();
+});
 router.post("/logout", logoutUser);
 router.post("/switch-to-user", switchToUserToken); // authMiddleware upar router.use me already hai
 // router.use(checkAccess);
@@ -157,7 +226,11 @@ router.post(
   uploadProfilePicture,
 );
 router.post("/skip-profile-picture", skipProfilePicture);
-router.put("/update-privacy/:id", updatePrivacy);
+router.put(
+  "/update-privacy/:id",
+  require("../../utils/ownership").requireSelf((req) => req.params.id, "privacy settings"),
+  updatePrivacy,
+);
 router.put(
   "/:id",
   upload.fields([

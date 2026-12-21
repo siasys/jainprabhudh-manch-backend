@@ -1,4 +1,5 @@
 const Post = require("../../model/SocialMediaModels/postModel");
+const { escapeRegex } = require("../../utils/searchQuery");
 const User = require("../../model/UserRegistrationModels/userModel");
 const UserInterest = require("../../model/SocialMediaModels/UserInterest");
 const { recordSignal, WEIGHTS: SIGNAL } = require("../../utils/interest");
@@ -27,6 +28,7 @@ const Block = require("../../model/Block User/Block");
 const { moderateImage } = require("../../utils/moderation");
 const BoostPlan = require("../../model/BoostPlan/BoostPlan");
 const mongoose = require("mongoose");
+const ContentView = require("../../model/SocialMediaModels/ContentView");
 const { parseVisibility } = require("../../utils/visibility");
 
 // const createPost = [
@@ -1028,8 +1030,12 @@ const voteOnPoll = async (req, res) => {
     const multi = post.allowMultiple === true;
     let action;
 
-    if (hasVoteOn(optIdx)) {
-      // Tapping the option you already chose = UNVOTE
+    if (hasVoteOn(optIdx) && !multi) {
+      // Single choice: each person votes once. Tapping the option you
+      // already chose keeps that vote (nothing changes).
+      action = "unchanged";
+    } else if (hasVoteOn(optIdx)) {
+      // Multi choice: tapping a chosen option removes just that one
       removeVoteFrom(optIdx);
       action = "unvoted";
     } else if (multi) {
@@ -1127,7 +1133,8 @@ const searchHashtags = async (req, res) => {
     }
 
     const hashtags = await Hashtag.find({
-      name: { $regex: `^${query.toLowerCase()}`, $options: "i" },
+      // escaped: "#c++" or "(" must not crash the search (was 500)
+      name: { $regex: `^${escapeRegex(query.trim().toLowerCase())}`, $options: "i" },
     })
       .sort({ count: -1 }) // most popular first
       .limit(10); // limit to top 10 suggestions
@@ -1206,6 +1213,9 @@ const getPostsByUser = asyncHandler(async (req, res) => {
     });
   }
 });
+
+const visibleCommentsOf = (post) =>
+  (post.comments || []).filter((c) => c && !c.isHidden && !c.isDeleted);
 
 const getPostById = asyncHandler(async (req, res) => {
   const { postId } = req.params;
@@ -1301,10 +1311,13 @@ const getPostById = asyncHandler(async (req, res) => {
     likeCount: post.likes.length,
     isLiked: hasUserLiked,
 
-    comments: post.comments.map((comment) => ({
+    // Comments hidden or deleted by an admin are not sent. Likes on comments
+    // and replies are sent so the app can show their counts.
+    comments: visibleCommentsOf(post).map((comment) => ({
       id: comment._id,
       _id: comment._id,
       text: comment.text,
+      likes: (comment.likes || []).map((id) => id.toString()),
       user: {
         id: comment.user?._id,
         _id: comment.user?._id,
@@ -1316,10 +1329,11 @@ const getPostById = asyncHandler(async (req, res) => {
         jainAadharStatus: comment.user?.jainAadharStatus,
       },
       createdAt: comment.createdAt,
-      replies: comment.replies.map((reply) => ({
+      replies: (comment.replies || []).map((reply) => ({
         id: reply._id,
         _id: reply._id,
         text: reply.text,
+        likes: (reply.likes || []).map((id) => id.toString()),
         user: {
           id: reply.user?._id,
           _id: reply.user?._id,
@@ -1334,7 +1348,17 @@ const getPostById = asyncHandler(async (req, res) => {
       })),
     })),
 
-    commentCount: post.comments.length,
+    // Comments + replies, without hidden ones (same count the app shows).
+    commentCount: visibleCommentsOf(post).reduce(
+      (n, c) => n + 1 + (c.replies?.length || 0),
+      0,
+    ),
+    // Views: only the owner gets them (likes and comments are public).
+    // (checked against the signed-in viewer, not ?userId, which anyone can send)
+    ...(req.viewer?._id &&
+    String(post.user?._id || post.user) === String(req.viewer._id)
+      ? { viewCount: post.viewCount || 0 }
+      : {}),
 
     userId: post.user?._id,
     userName: getDisplayName(post.user),
@@ -2890,11 +2914,32 @@ const toggleLike = [
       return res.status(404).json({ message: "Post not found" });
     }
 
-    const isLiked = post.likes.includes(userId);
+    // 2.2.7 build 80: like / unlike is one atomic update. Before, two taps at
+    // the same moment both read "not liked", both pushed, and the post kept a
+    // duplicate like (plus two notifications). Side effects now run only when
+    // this request really changed the like.
+    const wasLiked = post.likes.some((id) => id.toString() === String(userId));
+    const updated = wasLiked
+      ? await Post.findOneAndUpdate(
+          { _id: postId, likes: userId },
+          { $pull: { likes: userId } },
+          { new: true, projection: { likes: 1 } },
+        )
+      : await Post.findOneAndUpdate(
+          { _id: postId, likes: { $ne: userId } },
+          { $addToSet: { likes: userId } },
+          { new: true, projection: { likes: 1 } },
+        );
+    const changed = !!updated;
+    post.likes = changed
+      ? updated.likes
+      : ((await Post.findById(postId, { likes: 1 }).lean()) || {}).likes || post.likes;
+    const isLiked = wasLiked;
 
-    if (isLiked) {
+    if (!changed) {
+      // another request already made this change: no second notification
+    } else if (isLiked) {
       // ---- Unlike ----
-      post.likes = post.likes.filter((id) => id.toString() !== userId);
 
       // ⚡ PERF: teeno kaam ek dusre pe depend nahi karte -> parallel
       await Promise.all([
@@ -2919,7 +2964,6 @@ const toggleLike = [
       });
     } else {
       // ---- Like ----
-      post.likes.push(userId);
       // Interest: like raises the post's hashtags, topics and creator.
       recordSignal(userId, {
         hashtags: post.hashtags,
@@ -2938,6 +2982,8 @@ const toggleLike = [
 
         // Notification create + socket (logic same)
         (async () => {
+          // 2.2.7 build 80: no notification when you like your own post
+          if (String(post.user?._id || post.user) === String(userId)) return;
           const notification = new Notification({
             senderId: userId,
             receiverId: post.user._id,
@@ -2954,7 +3000,7 @@ const toggleLike = [
       ]);
     }
 
-    await post.save();
+    // likes were written by the atomic update above (post.save() could write back a stale list)
     // ⚡ PERF: dono cache keys parallel clear
     await Promise.all([
       invalidateCache(`post:${postId}`),
@@ -3076,7 +3122,52 @@ const getLikedUsers = asyncHandler(async (req, res) => {
     return res.status(404).json({ message: "Post not found" });
   }
 
-  res.status(200).json({ users: post.likes });
+  // One row per person (old data can list someone twice).
+  const seen = new Set();
+  const users = (post.likes || []).filter((u) => {
+    const id = String(u?._id || u);
+    if (!u || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  res.status(200).json({ users, total: users.length });
+});
+
+// GET /posts/:postId/viewers — who saw the post (owner only).
+// From ContentView (one row per person, kept 90 days). Newest first.
+const getPostViewers = asyncHandler(async (req, res) => {
+  const { postId } = req.params;
+  if (!mongoose.isValidObjectId(postId)) {
+    return res.status(400).json({ message: "Invalid post id" });
+  }
+  const post = await Post.findById(postId, { user: 1, viewCount: 1 }).lean();
+  if (!post) return res.status(404).json({ message: "Post not found" });
+  const me = String(req.user?._id || req.user?.id || "");
+  if (String(post.user) !== me) {
+    return res
+      .status(403)
+      .json({ message: "Only the owner can see who viewed this post" });
+  }
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+  const filter = { post: post._id, user: { $ne: post.user } };
+  const [total, rows] = await Promise.all([
+    ContentView.countDocuments(filter),
+    ContentView.find(filter, { user: 1, lastSeenAt: 1 })
+      .sort({ lastSeenAt: -1 })
+      .limit(limit)
+      .populate(
+        "user",
+        "fullName firstName lastName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
+      )
+      .lean(),
+  ]);
+  res.status(200).json({
+    total,
+    viewCount: post.viewCount || 0,
+    users: rows
+      .filter((r) => r.user)
+      .map((r) => ({ user: r.user, lastSeenAt: r.lastSeenAt })),
+  });
 });
 // Unlike a post
 const unlikePost = asyncHandler(async (req, res) => {
@@ -3513,18 +3604,21 @@ const addComment = async (req, res) => {
       "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
     );
 
-    // Send notification
-    const notification = new Notification({
-      senderId: userId,
-      receiverId: post.user,
-      type: "comment",
-      message: "commented on your post.",
-      postId: postId,
-    });
-    await notification.save();
+    // Send notification (2.2.7 build 80: not when you comment on your own
+    // post; the QA run showed "commented on your post" sent to yourself)
+    if (String(post.user?._id || post.user) !== String(userId)) {
+      const notification = new Notification({
+        senderId: userId,
+        receiverId: post.user,
+        type: "comment",
+        message: "commented on your post.",
+        postId: postId,
+      });
+      await notification.save();
 
-    const io = getIo();
-    io.to(post.user.toString()).emit("newNotification", notification);
+      const io = getIo();
+      io.to(post.user.toString()).emit("newNotification", notification);
+    }
 
     res.status(200).json({
       message: "Comment added successfully",
@@ -4232,6 +4326,7 @@ module.exports = {
   getCombinedFeed,
   getCombinedFeedOptimized,
   getLikedUsers,
+  getPostViewers,
   likeReply,
   likeComment,
   sharePost,

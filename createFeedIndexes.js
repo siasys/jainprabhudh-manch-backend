@@ -14,7 +14,8 @@
 require("dotenv").config();
 const mongoose = require("mongoose");
 
-const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
+const MONGO_URI =
+  process.env.MONGODB_URI || process.env.MONGO_URI || process.env.MONGODB_URL; // index.js uses MONGODB_URL
 
 async function run() {
   if (!MONGO_URI) {

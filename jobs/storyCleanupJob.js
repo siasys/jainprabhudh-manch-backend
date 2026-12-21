@@ -13,7 +13,13 @@ const { extractS3KeyFromUrl } = require('../utils/s3Utils');
 //   threw on every run, and imported the S3 config object instead of the
 //   client, so nothing was ever cleaned. Only files under "stories/" are
 //   removed from S3, so a story can never delete a post's file.
-const ARCHIVE_DAYS = 30;
+// 2.2.6 (owner's decision, 19 Dec 2026): past stories are KEPT FOREVER so the
+// owner can see them any time in Profile > Story > Story archive. They still
+// leave the story ring after 24 h (storyController filters by media time).
+// STORY_KEEP_DAYS (env) can set a limit later; 0 or unset = keep forever, and
+// then this job deletes nothing even if STORY_CLEANUP_DELETE is true.
+const KEEP_FOREVER = 0;
+const ARCHIVE_DAYS = Math.max(0, parseInt(process.env.STORY_KEEP_DAYS, 10) || KEEP_FOREVER);
 const BATCH = 500;
 const S3_DELETE_MAX = 1000;
 const STORY_KEY_PREFIX = 'stories/';
@@ -82,6 +88,10 @@ const DELETE_ENABLED = () => String(process.env.STORY_CLEANUP_DELETE).toLowerCas
 // Story cleanup function
 const cleanupExpiredStories = async () => {
   try {
+    if (ARCHIVE_DAYS === KEEP_FOREVER) {
+      console.log('Story cleanup: past stories are kept forever (STORY_KEEP_DAYS not set). Nothing deleted.');
+      return;
+    }
     if (!DELETE_ENABLED()) {
       const cutoffDry = new Date(Date.now() - ARCHIVE_DAYS * 24 * 60 * 60 * 1000);
       const wouldDelete = await Story.countDocuments({

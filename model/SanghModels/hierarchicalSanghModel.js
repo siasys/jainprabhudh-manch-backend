@@ -75,6 +75,8 @@ const officeBearerSchema = new mongoose.Schema({
     pincode: String,
     country: String,
   },
+  // 2.2.7: short description the office bearer edit screen saves
+  description: String,
   appointmentDate: {
     type: Date,
     default: Date.now,
@@ -787,6 +789,9 @@ hierarchicalSanghSchema.methods.getChildSanghs = async function () {
 };
 
 // Optimize indexes for common query patterns
+// 2.2.7 build 80: Explore Sangh search sorts newest first (in-memory sort
+// of every Sangh before; see reports/search-tests.md)
+hierarchicalSanghSchema.index({ createdAt: -1 });
 hierarchicalSanghSchema.index({ level: 1 });
 hierarchicalSanghSchema.index({ parentSangh: 1 });
 hierarchicalSanghSchema.index({ state: 1 });

@@ -1,6 +1,6 @@
 // Explore search (Jaintva 2.2.0, plan items 6, 13, 14, 16, 24).
 //
-// GET /api/search?q=&type=all|users|posts|sangh|locations|jobs&page=&limit=
+// GET /api/search?q=&type=all|users|posts|sangh|locations|jobs|tirths&page=&limit=&accountType=user|business|sadhu|tirth|people
 // GET /api/search/location-posts?city=&page=&limit=
 //
 // Response shapes follow claude-apps -dev -processs/api-contract-2.2.0.md.
@@ -15,6 +15,7 @@ const User = require("../../model/UserRegistrationModels/userModel");
 const Block = require("../../model/Block User/Block");
 const HierarchicalSangh = require("../../model/SanghModels/hierarchicalSanghModel");
 const Rojgar = require("../../model/Rojgar Modal/RojgarModel");
+const Tirth = require("../../model/TirthModels/tirthModel");
 const { PUBLIC_MATCH } = require("../../utils/visibility");
 const { convertS3UrlToCDN } = require("../../utils/s3Utils");
 const {
@@ -38,6 +39,10 @@ const USER_ROW_FIELDS =
   "location.city location.state accountType businessName tirthName sadhuName accountStatus";
 
 const ACCOUNT_TYPES = ["user", "business", "sadhu", "tirth"];
+// accountType=people -> everyone except business and tirth accounts (the
+// Explore "People" chip). Before 2.2.7 the app filtered one page on the phone,
+// so a page could come back empty while matching rows were on later pages.
+const PEOPLE_TYPES = ["user", "sadhu"];
 
 // Scheduled posts are hidden by the Post pre-find hook; aggregates skip hooks,
 // so the same rule is written out for them.
@@ -70,6 +75,12 @@ const searchUsersList = async ({ q, skip, limit, blocked, accountType }) => {
     _id: { $nin: blocked },
   };
   if (ACCOUNT_TYPES.includes(accountType)) filter.accountType = accountType;
+  else if (accountType === "people") {
+    // old accounts may have no accountType at all: they are people too
+    filter.$and = [
+      { $or: [{ accountType: { $in: PEOPLE_TYPES } }, { accountType: { $exists: false } }, { accountType: null }] },
+    ];
+  }
   if (rx) {
     const handle = cleanQuery(q).replace(/^@+/, "");
     const handleRx = handle ? new RegExp(escapeRegex(handle), "i") : rx;
@@ -316,12 +327,59 @@ const searchJobsList = async ({ q, skip, limit }) => {
   };
 };
 
+// ───────────────────────── tirths (stored Tirth places) ─────────────────────────
+// Same rows as the Tirth list (GET /api/tirth/get): every Tirth that is not
+// deleted, in the same card shape, so the Explore "Tirth" chip shows the
+// stored Tirths and opens TirthFullProfile.
+const searchTirthsList = async ({ q, skip, limit }) => {
+  const rx = buildContainsRegex(q);
+  const filter = { status: { $ne: "inactive" } };
+  if (rx) {
+    filter.$or = [
+      { "basic.name": rx },
+      { "basic.trust": rx },
+      { "address.city": rx },
+      { "address.district": rx },
+      { "address.state": rx },
+    ];
+  }
+  const rows = await Tirth.find(filter)
+    .select("basic.name basic.trust basic.sect basic.type address.city address.district address.state address.country photos accOn applicationStatus createdAt")
+    .sort({ "basic.name": 1, _id: 1 })
+    .skip(skip)
+    .limit(limit + 1)
+    .lean();
+  const { items, hasMore } = pageResult(rows, limit);
+  const ranked = sortByRank(items, (t) => [t.basic?.name, t.address?.city, t.address?.state], q);
+  return {
+    items: ranked.map((t) => {
+      const photo = Array.isArray(t.photos) && t.photos[0] ? convertS3UrlToCDN(t.photos[0]) : "";
+      return {
+        _id: t._id,
+        name: t.basic?.name || "",
+        trust: t.basic?.trust || "",
+        sect: t.basic?.sect || "",
+        type: t.basic?.type || "",
+        city: t.address?.city || "",
+        district: t.address?.district || "",
+        state: t.address?.state || "",
+        country: t.address?.country || "",
+        photo,
+        accOn: !!t.accOn,
+        applicationStatus: t.applicationStatus,
+      };
+    }),
+    hasMore,
+  };
+};
+
 const RUNNERS = {
   users: { key: "users", run: searchUsersList },
   posts: { key: "posts", run: searchPostsList },
   sangh: { key: "sanghs", run: searchSanghsList },
   locations: { key: "locations", run: searchLocationsList },
   jobs: { key: "jobs", run: searchJobsList },
+  tirths: { key: "tirths", run: searchTirthsList },
 };
 
 /** GET /api/search */
@@ -342,6 +400,7 @@ const search = asyncHandler(async (req, res) => {
     sanghs: [],
     locations: [],
     jobs: [],
+    tirths: [],
   };
 
   try {

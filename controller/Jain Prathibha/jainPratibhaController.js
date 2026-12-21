@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const { convertS3UrlToCDN } = require('../../utils/s3Utils');
 const JainPratibha = require('../../model/Jain Prathibha/JainPratibhaModal');
 
@@ -30,8 +31,8 @@ exports.getAllPosts = async (req, res) => {
       // Search in talent and description fields
       query = {
         $or: [
-          { talent: { $regex: search, $options: 'i' } },
-          { description: { $regex: search, $options: 'i' } }
+          { talent: { $regex: escapeRegex(search), $options: 'i' } },
+          { description: { $regex: escapeRegex(search), $options: 'i' } }
         ]
       };
     }

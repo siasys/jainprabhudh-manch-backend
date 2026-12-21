@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const User = require("../../model/UserRegistrationModels/userModel");
 const JainAadharApplication = require("../../model/UserRegistrationModels/jainAadharModel");
 const ScreenTime = require("../../model/UserRegistrationModels/screenTimeModel");
@@ -16,6 +17,9 @@ const {
   sendPasswordResetEmail,
 } = require("../../services/nodemailerEmailService");
 const { convertS3UrlToCDN } = require("../../utils/s3Utils");
+// User text goes into regexes below: escape it so "(", "[", "+" or "*" can't
+// crash the query (500) or match everything.
+const { escapeRegex } = require("../../utils/searchQuery");
 const {
   isPasswordMatched,
   validatePassword,
@@ -42,7 +46,7 @@ const {
 
 // Generate a random 6-digit code
 const generateVerificationCode = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return crypto.randomInt(100000, 1000000).toString();
 };
 
 // Function to generate fullName dynamically
@@ -1109,7 +1113,7 @@ const sendChangeEmailOtp = asyncHandler(async (req, res) => {
   }
 
   // Generate 6-digit OTP
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  const code = crypto.randomInt(100000, 1000000).toString();
 
   user.tempEmailChange = {
     email: newEmail,
@@ -1183,7 +1187,7 @@ const sendChangePhoneOtp = asyncHandler(async (req, res) => {
   if (!user) return errorResponse(res, "User not found", 404);
 
   // Generate 6-digit OTP
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  const code = crypto.randomInt(100000, 1000000).toString();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
 
   user.tempPhoneChange = {
@@ -1318,7 +1322,7 @@ const requestPasswordResetMobile = asyncHandler(async (req, res) => {
     );
   }
   // Generate 6-digit OTP
-  const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
+  const resetCode = crypto.randomInt(100000, 1000000).toString();
   const codeExpiry = new Date();
   codeExpiry.setMinutes(codeExpiry.getMinutes() + 30);
 
@@ -1733,7 +1737,7 @@ const getAllUsers = asyncHandler(async (req, res) => {
   const isSlim = req.query.slim === "1" || req.query.slim === "true";
 
   if (search) {
-    const searchRegex = new RegExp(search, "i");
+    const searchRegex = new RegExp(escapeRegex(String(search)), "i");
     query.$or = [
       { firstName: searchRegex },
       { lastName: searchRegex },
@@ -1749,10 +1753,10 @@ const getAllUsers = asyncHandler(async (req, res) => {
     ];
   }
 
-  if (country) query["location.country"] = new RegExp(country, "i");
-  if (state) query["location.state"] = new RegExp(state, "i");
-  if (district) query["location.district"] = new RegExp(district, "i");
-  if (city) query["location.city"] = new RegExp(city, "i");
+  if (country) query["location.country"] = new RegExp(escapeRegex(String(country)), "i");
+  if (state) query["location.state"] = new RegExp(escapeRegex(String(state)), "i");
+  if (district) query["location.district"] = new RegExp(escapeRegex(String(district)), "i");
+  if (city) query["location.city"] = new RegExp(escapeRegex(String(city)), "i");
 
   if (gender) query.gender = gender;
   if (role) query.role = role;
@@ -1971,7 +1975,9 @@ const getUserById = asyncHandler(async (req, res) => {
         "firstName lastName fullName profilePicture location accountType " +
           "role sanghRoles panchRoles tirthRoles vyaparRoles sadhuRoles jainAadharNumber " +
           "businessName sadhuName tirthName gender phoneNumber " +
-          "username usernameChangedAt jainAadharStatus jobRole",
+          "username usernameChangedAt jainAadharStatus jobRole " +
+          // 2.2.7 build 80: the Home story row hides these people's stories
+          "hiddenStoriesFrom",
       )
       .lean();
     if (!basicUser) {
@@ -2603,11 +2609,13 @@ const updatePrivacy = asyncHandler(async (req, res) => {
   const { id } = req.params;
   const { privacy } = req.body;
 
+  // 2.2.7 build 80: the route lets only the owner in (utils/ownership), and
+  // the reply never carries the stored login token or reset / push codes.
   const user = await User.findByIdAndUpdate(
     id,
     { privacy },
     { new: true },
-  ).select("-password -__v");
+  ).select("-password -__v -token -resetPasswordCode -verificationCode -fcmTokens");
 
   if (!user) {
     return res.status(404).json({ error: "User not found" });
@@ -2729,12 +2737,12 @@ const searchUsers = asyncHandler(async (req, res) => {
 
     const users = await User.find({
       $or: [
-        { firstName: { $regex: query, $options: "i" } },
-        { lastName: { $regex: query, $options: "i" } },
-        { fullName: { $regex: query, $options: "i" } },
-        { username: { $regex: query, $options: "i" } },
-        { phoneNumber: { $regex: query, $options: "i" } },
-        { email: { $regex: query, $options: "i" } },
+        { firstName: { $regex: escapeRegex(String(query)), $options: "i" } },
+        { lastName: { $regex: escapeRegex(String(query)), $options: "i" } },
+        { fullName: { $regex: escapeRegex(String(query)), $options: "i" } },
+        { username: { $regex: escapeRegex(String(query)), $options: "i" } },
+        { phoneNumber: { $regex: escapeRegex(String(query)), $options: "i" } },
+        { email: { $regex: escapeRegex(String(query)), $options: "i" } },
       ],
     })
       .select("_id firstName lastName phoneNumber email roles profilePicture username jainAadharStatus")

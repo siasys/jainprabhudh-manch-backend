@@ -671,6 +671,16 @@ const getAllSanghs = asyncHandler(async (req, res) => {
   try {
     const { query, level, sanghType, state, district, city } = req.query;
     const isSlim = req.query.slim === "1" || req.query.slim === "true";
+    // 2.2.7: a slim list may keep "panches" (Panch Chaupal needs only the
+    // Panch names and photos, not members or payments). Only this one array
+    // can be asked back; everything else stays out.
+    const includePanches = String(req.query.include || "")
+      .split(",")
+      .map((x) => x.trim())
+      .includes("panches");
+    // 2.2.7: only Sanghs that have at least one Panch (Panch Chaupal list)
+    const onlyWithPanches =
+      req.query.hasPanches === "1" || req.query.hasPanches === "true";
 
     // Base criteria — optional direct filters (sab optional, na aaye to ignore)
     const searchCriteria = {};
@@ -706,16 +716,30 @@ const getAllSanghs = asyncHandler(async (req, res) => {
       ];
     }
 
+    if (onlyWithPanches) searchCriteria["panches.0"] = { $exists: true };
+
     let sanghs;
     if (isSlim) {
       // ⚡ slim: bhaari arrays bahar, sirf member count. 60s cache — sab users
       // ke liye same list hai; koi sangh write hote hi cache saaf (route me).
       const cacheKey =
         "sanghs:all:" +
-        JSON.stringify({ query, level, sanghType, state, district, city });
+        JSON.stringify({
+          query,
+          level,
+          sanghType,
+          state,
+          district,
+          city,
+          includePanches,
+          onlyWithPanches,
+        });
       sanghs = await memoCache.remember(cacheKey, 60 * 1000, async () => {
         const projection = {};
-        SANGH_SLIM_EXCLUDE.forEach((f) => (projection[f] = 0));
+        SANGH_SLIM_EXCLUDE.forEach((f) => {
+          if (f === "panches" && includePanches) return;
+          projection[f] = 0;
+        });
         const rows = await HierarchicalSangh.aggregate([
           { $match: searchCriteria },
           {
@@ -1574,10 +1598,21 @@ const updateHierarchicalSangh = asyncHandler(async (req, res) => {
     // Build update fields
     const updateFields = {};
     if (name) updateFields["officeBearers.$[elemTarget].name"] = name;
+    // 2.2.7: write to the fields the office bearer schema really has.
+    // mobileNumber, pinCode and a plain-text address were set on paths the
+    // schema does not define, so Mongoose dropped them and the save
+    // "worked" without storing anything.
     if (mobileNumber)
-      updateFields["officeBearers.$[elemTarget].mobileNumber"] = mobileNumber;
-    if (address) updateFields["officeBearers.$[elemTarget].address"] = address;
-    if (pinCode) updateFields["officeBearers.$[elemTarget].pinCode"] = pinCode;
+      updateFields["officeBearers.$[elemTarget].phoneNumber"] = String(
+        mobileNumber,
+      ).trim();
+    if (typeof address === "string" && address.trim())
+      updateFields["officeBearers.$[elemTarget].address.street"] =
+        address.trim();
+    if (pinCode)
+      updateFields["officeBearers.$[elemTarget].address.pincode"] = String(
+        pinCode,
+      ).trim();
     if (paymentStatus)
       updateFields["officeBearers.$[elemTarget].paymentStatus"] = paymentStatus;
     if (req.body.description)
@@ -1586,6 +1621,8 @@ const updateHierarchicalSangh = asyncHandler(async (req, res) => {
     if (req.files?.[`${role}Photo`]) {
       const photo = convertS3UrlToCDN(req.files[`${role}Photo`][0].location);
       updateFields["officeBearers.$[elemTarget].photo"] = photo;
+      // 2.2.7: the schema keeps the picture in userImage (photo is dropped)
+      updateFields["officeBearers.$[elemTarget].userImage"] = photo;
     }
 
     // if (req.files?.[`${role}JainAadhar`]) {
@@ -2815,7 +2852,7 @@ const getSanghMembers = asyncHandler(async (req, res) => {
 
     // Apply search filter if provided
     if (search) {
-      const searchRegex = new RegExp(search, "i");
+      const searchRegex = new RegExp(escapeRegex(search), "i");
       members = members.filter(
         (member) =>
           searchRegex.test(member.name) ||

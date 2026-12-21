@@ -8,6 +8,7 @@ const HierarchicalSangh = require("../../model/SanghModels/hierarchicalSanghMode
 const Friendship = require("../../model/SocialMediaModels/friendshipModel");
 const { containsBadWords } = require("../../utils/filterBadWords");
 const Notification = require("../../model/SocialMediaModels/notificationModel");
+const Block = require("../../model/Block User/Block");
 
 const { moderateImage, moderateVideo } = require("../../utils/moderation");
 const { default: mongoose } = require("mongoose");
@@ -16,6 +17,7 @@ const {
   loadViewerContext,
   canViewItem,
 } = require("../../utils/visibility");
+const { mergeStoriesByOwner } = require("../../utils/storyGroups");
 
 const createStory = asyncHandler(async (req, res) => {
   try {
@@ -65,6 +67,9 @@ const createStory = asyncHandler(async (req, res) => {
           location: file.location,
           type: type || "image",
           variants: file.variants || null, // ✅ NEW (2.2.0) photo copies
+          // ✅ NEW (2.2.6): video first frame, uploaded by uploadToS3.
+          // It was made but never saved, so video stories had no thumbnail.
+          thumbnailUrl: file.thumbnailUrl || null,
         }))
       : [];
 
@@ -93,6 +98,9 @@ const createStory = asyncHandler(async (req, res) => {
       mediaArray.push({
         url: cdnUrl,
         ...sizes,
+        ...(file.thumbnailUrl
+          ? { thumbnail: convertS3UrlToCDN(file.thumbnailUrl) }
+          : {}),
         type: file.type,
         text: mediaText,
         textStyle: Array.isArray(textStyle)
@@ -124,13 +132,23 @@ const createStory = asyncHandler(async (req, res) => {
     }
 
     // 🔎 Check if existing story in last 24h
+    // One story ring per person: new media goes into the person's NEWEST
+    // record that is still open (made in the last 24 h, not in a highlight),
+    // and for a Sangh story only into that same Sangh's record. The 24 h
+    // window stays: getAllStories / getStoriesByUser read records of the
+    // last 48 h only, and it keeps one record from growing for ever. Two
+    // live records can still exist (after a highlight, or across the 24 h
+    // line); the feed merges them into one entry (mergeStoriesByOwner).
     const existingStory = await Story.findOne({
       userId,
       isSanghStory: isSanghStory === "true",
+      ...(isSanghStory === "true" && sanghId && mongoose.Types.ObjectId.isValid(sanghId)
+        ? { sanghId }
+        : {}),
       createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
       // ✅ NEW (2.2.0): new media never goes into a story that is already in a highlight
       isHighlighted: { $ne: true },
-    });
+    }).sort({ createdAt: -1 });
 
     let savedStory;
 
@@ -156,7 +174,22 @@ const createStory = asyncHandler(async (req, res) => {
       });
     }
 
-    const senderUser = await User.findById(userId).select("fullName");
+    const senderUser = await User.findById(userId).select(
+      "fullName firstName businessName sadhuName tirthName accountType",
+    );
+    // Same name rule as the push hook (business / sadhu / tirth accounts have
+    // no fullName, which made "undefined mentioned you in a story").
+    const senderName =
+      (senderUser?.accountType === "business"
+        ? senderUser?.businessName
+        : senderUser?.accountType === "sadhu"
+          ? senderUser?.sadhuName
+          : senderUser?.accountType === "tirth"
+            ? senderUser?.tirthName
+            : senderUser?.fullName) ||
+      senderUser?.fullName ||
+      senderUser?.firstName ||
+      "Someone";
 
     const allMentionedUserIds = new Set();
     // mediaItem ka index track karo taaki mediaId mil sake
@@ -181,20 +214,64 @@ const createStory = asyncHandler(async (req, res) => {
       }
     }
 
+    // 2.2.7 story mentions: Notification.insertMany() does NOT run the
+    // schema's post("save") hook, so mentioned people got a row in the
+    // Notifications list but never a push. Notification.create() saves each
+    // one through save(), which sends the push (with storyId + mediaId, so
+    // tapping it opens exactly this story item).
+    // Also: the story is already saved here, so a notification error must
+    // not turn the upload into a 500 (the app would say "failed" and the
+    // user would post the same story twice).
     if (allMentionedUserIds.size > 0) {
-      const notificationDocs = Array.from(allMentionedUserIds).map(
-        (mentionedId) => ({
-          senderId: userId,
-          receiverId: new mongoose.Types.ObjectId(mentionedId),
-          type: "mention",
-          message: `${senderUser.fullName} mentioned you in a story`,
-          isRead: false,
-          storyId: savedStory._id, // ✅ Story ID
-          mediaId: mentionMediaMap.get(mentionedId) || null, // ✅ Media ID
-        }),
-      );
-
-      await Notification.insertMany(notificationDocs);
+      try {
+        const mediaById = new Map(
+          savedStory.media.map((m) => [String(m._id), m]),
+        );
+        // People who blocked the poster (or were blocked) are never notified.
+        const blockRels = await Block.find({
+          $or: [
+            { blocker: userId, blocked: { $in: [...allMentionedUserIds] } },
+            { blocked: userId, blocker: { $in: [...allMentionedUserIds] } },
+          ],
+        })
+          .select("blocker blocked")
+          .lean();
+        const blockedIds = new Set(
+          blockRels.map((r) =>
+            String(r.blocker) === String(userId)
+              ? String(r.blocked)
+              : String(r.blocker),
+          ),
+        );
+        const receivers = [];
+        for (const mentionedId of allMentionedUserIds) {
+          if (blockedIds.has(mentionedId)) continue;
+          const mediaId = mentionMediaMap.get(mentionedId) || null;
+          const item = mediaId ? mediaById.get(String(mediaId)) : null;
+          // Privacy: don't notify (and so don't show the story to) someone
+          // the story's audience setting does not include.
+          if (item && (item.visibility || "public") !== "public") {
+            const ctx = await loadViewerContext(mentionedId);
+            if (!canViewItem(item, userId, ctx)) continue;
+          }
+          receivers.push({ mentionedId, mediaId });
+        }
+        await Promise.allSettled(
+          receivers.map(({ mentionedId, mediaId }) =>
+            Notification.create({
+              senderId: userId,
+              receiverId: new mongoose.Types.ObjectId(mentionedId),
+              type: "mention",
+              message: `${senderName} mentioned you in a story`,
+              isRead: false,
+              storyId: savedStory._id, // ✅ Story ID
+              mediaId, // ✅ Media ID
+            }),
+          ),
+        );
+      } catch (notifyErr) {
+        console.error("Story mention notification error:", notifyErr.message);
+      }
     }
     // 📌 Populate mentionUsers properly
     const populatedStory = await Story.findById(savedStory._id)
@@ -307,10 +384,14 @@ const getAllStories = asyncHandler(async (req, res) => {
       })
       .filter(Boolean);
 
+    // One entry per person: a person's records are merged (each media item
+    // keeps its record id in _storyId). See utils/storyGroups.js.
+    const mergedStories = mergeStoriesByOwner(filteredStories);
+
     res.status(200).json({
       success: true,
-      count: filteredStories.length,
-      data: filteredStories,
+      count: mergedStories.length,
+      data: mergedStories,
     });
   } catch (error) {
     console.error("Error fetching stories:", error);
@@ -454,7 +535,17 @@ const deleteStoryMedia = asyncHandler(async (req, res) => {
     const userId = req.user._id;
     const userRole = req.user.role;
 
-    const story = await Story.findById(storyId);
+    let story = await Story.findById(storyId);
+    // The feed merges a person's records into one entry whose _id is the
+    // newest record. An app build that sends that id for an item of an
+    // older record is pointed to the record that really holds the item.
+    if (
+      (!story || !story.media.id(mediaId)) &&
+      mongoose.Types.ObjectId.isValid(mediaId)
+    ) {
+      const holder = await Story.findOne({ "media._id": mediaId });
+      if (holder) story = holder;
+    }
     if (!story) {
       return res.status(404).json({
         success: false,
@@ -483,15 +574,17 @@ const deleteStoryMedia = asyncHandler(async (req, res) => {
 
     // If no media left, delete entire story
     if (story.media.length === 0) {
-      await Story.findByIdAndDelete(storyId);
+      // story._id: the record that held the item (may differ from the
+      // :storyId in the URL, see above)
+      await Story.findByIdAndDelete(story._id);
 
       // Remove story reference from User
       await User.findByIdAndUpdate(story.userId, {
-        $pull: { story: storyId },
+        $pull: { story: story._id },
       });
 
       // Delete related story reports
-      await StoryReport.deleteMany({ storyId: storyId });
+      await StoryReport.deleteMany({ storyId: story._id });
 
       return res.json({
         success: true,

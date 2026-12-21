@@ -4,7 +4,8 @@
 // GET    /api/stories/highlights/user/:userId
 // PUT    /api/stories/highlights/:id           { title?, cover?, addStoryIds?, removeStoryIds? }
 // DELETE /api/stories/highlights/:id
-// GET    /api/stories/archive/me               own stories of the last 30 days
+// GET    /api/stories/archive/me?limit=&before=  own past stories, newest first,
+//        kept forever (2.2.6), sent in pages
 //
 // storyIds are Story document ids. A story *media* id is also accepted and is
 // turned into the Story that holds it.
@@ -16,7 +17,8 @@ const Story = require("../../model/SocialMediaModels/storyModel");
 const { convertS3UrlToCDN } = require("../../utils/s3Utils");
 const { loadViewerContext, canViewItem } = require("../../utils/visibility");
 
-const ARCHIVE_DAYS = 30;
+const ARCHIVE_PAGE_DEFAULT = 60;
+const ARCHIVE_PAGE_MAX = 100;
 const MAX_STORIES_PER_HIGHLIGHT = 100;
 const MAX_HIGHLIGHTS_PER_USER = 50;
 
@@ -90,7 +92,10 @@ const loadStories = (filter) =>
 const firstMediaUrl = (story) => {
   const m = (story?.media || []).find((x) => !x.isDeleted && x.url);
   if (!m) return null;
-  return convertS3UrlToCDN(m.type === "video" && m.thumbnail ? m.thumbnail : m.url);
+  // a video without a thumbnail has no picture: null (the app then shows its
+  // own placeholder) instead of the video file URL, which <Image> can't show
+  if (m.type === "video") return m.thumbnail ? convertS3UrlToCDN(m.thumbnail) : null;
+  return convertS3UrlToCDN(m.thumbnail || m.small || m.url);
 };
 
 // POST /api/stories/highlights
@@ -233,18 +238,78 @@ const deleteHighlight = asyncHandler(async (req, res) => {
   return res.json({ success: true });
 });
 
-// GET /api/stories/archive/me
+// GET /api/stories/archive/me?limit=60&before=<cursor>
+// 2.2.6: stories are kept forever, so the archive is sent in pages of story
+// ITEMS (one Story document holds every item a user ever posted). Newest
+// first. Reply: { success, stories: [story with only this page's items],
+// hasMore, nextCursor }. Items are grouped back under their Story so the app
+// and the highlight picker keep working with the same shape.
+const parseCursor = (raw) => {
+  const [iso, id] = String(raw || "").split("_");
+  const at = new Date(iso);
+  if (!iso || Number.isNaN(at.getTime())) return null;
+  return { at, id: isId(id) ? new mongoose.Types.ObjectId(id) : null };
+};
+
 const getMyStoryArchive = asyncHandler(async (req, res) => {
-  const since = new Date(Date.now() - ARCHIVE_DAYS * 24 * 60 * 60 * 1000);
-  const stories = await loadStories({
-    userId: req.user._id,
-    $or: [{ createdAt: { $gte: since } }, { "media.createdAt": { $gte: since } }],
-  });
-  const list = stories
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-    .map((s) => shapeStory(s, null, true))
-    .filter(Boolean);
-  return res.json({ success: true, stories: list });
+  const limit = Math.min(
+    ARCHIVE_PAGE_MAX,
+    Math.max(1, parseInt(req.query.limit, 10) || ARCHIVE_PAGE_DEFAULT),
+  );
+  const cursor = parseCursor(req.query.before);
+
+  const pipeline = [
+    { $match: { userId: req.user._id } },
+    { $unwind: "$media" },
+    { $match: { "media.isDeleted": { $ne: true } } },
+    { $addFields: { _at: { $ifNull: ["$media.createdAt", "$createdAt"] } } },
+  ];
+  if (cursor) {
+    pipeline.push({
+      $match: cursor.id
+        ? { $or: [{ _at: { $lt: cursor.at } }, { _at: cursor.at, "media._id": { $lt: cursor.id } }] }
+        : { _at: { $lt: cursor.at } },
+    });
+  }
+  pipeline.push(
+    { $sort: { _at: -1, "media._id": -1 } },
+    { $limit: limit + 1 },
+    { $project: { views: 0 } },
+  );
+  const rows = await Story.aggregate(pipeline);
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+
+  // group the page's items back under their Story, newest story first
+  const groups = [];
+  const byId = new Map();
+  for (const r of page) {
+    const key = String(r._id);
+    let g = byId.get(key);
+    if (!g) {
+      const { media, _at, ...rest } = r;
+      g = { ...rest, media: [] };
+      byId.set(key, g);
+      groups.push(g);
+    }
+    const m = r.media;
+    g.media.push({
+      ...m,
+      url: m.url ? convertS3UrlToCDN(m.url) : m.url,
+      small: m.small ? convertS3UrlToCDN(m.small) : m.small,
+      thumbnail: m.thumbnail ? convertS3UrlToCDN(m.thumbnail) : m.thumbnail,
+    });
+  }
+  await Story.populate(groups, [
+    { path: "userId", select: OWNER_FIELDS },
+    { path: "sanghId", select: "name sanghImage" },
+    { path: "media.mentionUsers", select: "fullName profilePicture _id username jainAadharStatus" },
+  ]);
+
+  const last = page[page.length - 1];
+  const nextCursor =
+    hasMore && last ? `${new Date(last._at).toISOString()}_${last.media._id}` : null;
+  return res.json({ success: true, stories: groups, hasMore, nextCursor });
 });
 
 module.exports = {

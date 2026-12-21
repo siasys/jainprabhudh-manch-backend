@@ -1,7 +1,7 @@
 // Pure helpers for GET /api/search (plan items 6, 13, 14, 16, 24).
 // No database here, so they can be tested with node:test.
 
-const SEARCH_TYPES = ["all", "users", "posts", "sangh", "locations", "jobs"];
+const SEARCH_TYPES = ["all", "users", "posts", "sangh", "locations", "jobs", "tirths"];
 const DEFAULT_LIMIT = 15;
 const MAX_LIMIT = 30;
 const ALL_LIMIT = 8; // per list when type=all
@@ -53,6 +53,7 @@ const normalizeType = (type) => {
   if (t === "job") return "jobs";
   if (t === "user" || t === "people") return "users";
   if (t === "post") return "posts";
+  if (t === "tirth") return "tirths";
   return SEARCH_TYPES.includes(t) ? t : "all";
 };
 

@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const {
   GroupChat,
   decrypt,
@@ -303,7 +304,7 @@ exports.createOrFindGotraGroup = async (req, res) => {
 
     // Gotra ke basis par saare Jain Aadhar users fetch karein
     const gotraUsers = await JainAadhar.find({
-      gotra: { $regex: new RegExp(`^${gotra}$`, "i") },
+      gotra: { $regex: new RegExp(`^${escapeRegex(gotra)}$`, "i") },
     }).select("userId");
 
     if (gotraUsers.length === 0) {
@@ -317,7 +318,7 @@ exports.createOrFindGotraGroup = async (req, res) => {
 
     // Check if group already exists (case-insensitive)
     let existingGroup = await GroupChat.findOne({
-      groupName: new RegExp(`^${gotra}\\s*गोत्र\\s*ग्रुप$`, "i"),
+      groupName: new RegExp(`^${escapeRegex(gotra)}\\s*गोत्र\\s*ग्रुप$`, "i"),
     });
 
     let groupImage = req.file ? req.file.location : null;
@@ -410,7 +411,7 @@ exports.createOrFindHierarchicalSanghGroup = async (req, res) => {
 
     // ✅ Check if group already exists
     let existingGroup = await GroupChat.findOne({
-      groupName: new RegExp(`^${groupName}$`, "i"),
+      groupName: new RegExp(`^${escapeRegex(groupName)}$`, "i"),
     });
 
     if (existingGroup) {

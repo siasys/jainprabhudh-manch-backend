@@ -77,7 +77,7 @@ async function vote(doc, userId, optionIndex) {
   return res;
 }
 
-test("single choice: vote, change, unvote, vote again", async () => {
+test("single choice: vote once, re-tap keeps it, change any time", async () => {
   const doc = pollDoc();
   const me = id();
   let r = await vote(doc, me, 0);
@@ -91,13 +91,14 @@ test("single choice: vote, change, unvote, vote again", async () => {
   assert.equal(r.body.totalVotes, 1);
 
   r = await vote(doc, me, 2);
-  assert.equal(r.body.action, "unvoted");
-  assert.equal(r.body.totalVotes, 0);
-  assert.equal(doc.votedUsers.length, 0);
+  assert.equal(r.body.action, "unchanged");
+  assert.equal(r.body.totalVotes, 1);
+  assert.equal(doc.votedUsers.length, 1);
 
   r = await vote(doc, me, 1);
-  assert.equal(r.body.action, "voted");
+  assert.equal(r.body.action, "changed");
   assert.deepEqual(r.body.pollVotes[1], [me.toString()]);
+  assert.equal(r.body.totalVotes, 1);
 });
 
 test("multi choice: add and remove options independently", async () => {

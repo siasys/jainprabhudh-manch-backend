@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const { convertS3UrlToCDN } = require('../../utils/s3Utils');
 const JainHostal = require('../../model/Jain hostal/JainHostalModal');
 
@@ -46,8 +47,8 @@ exports.getAllHostals = async (req, res) => {
       // Search in both name and location fields
       query = {
         $or: [
-          { name: { $regex: search, $options: 'i' } },
-          { location: { $regex: search, $options: 'i' } }
+          { name: { $regex: escapeRegex(search), $options: 'i' } },
+          { location: { $regex: escapeRegex(search), $options: 'i' } }
         ]
       };
     }

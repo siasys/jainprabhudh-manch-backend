@@ -28,6 +28,9 @@ const storySchema = new mongoose.Schema({
       small: { type: String },
       medium: { type: String },
       large: { type: String },
+      // ✅ NEW (2.2.6): first-frame picture of a video story (made by the
+      // upload middleware). Profile Story tab / highlights show it.
+      thumbnail: { type: String },
       text: { type: String, default: "" },
       textStyle: {
         x: { type: Number, default: 0.5 },

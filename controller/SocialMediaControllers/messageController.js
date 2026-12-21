@@ -9,7 +9,7 @@ const Conversation = require("../../model/SocialMediaModels/conversationModel");
 const HierarchicalSangh = require("../../model/SanghModels/hierarchicalSanghModel");
 const Post = require("../../model/SocialMediaModels/postModel");
 const mongoose = require("mongoose");
-const { getIo, getUserStatus } = require("../../websocket/socket");
+const { getIo, getUserStatus, markEmitted } = require("../../websocket/socket");
 const { s3Client, DeleteObjectCommand } = require("../../config/s3Config");
 const { successResponse, errorResponse } = require("../../utils/apiResponse");
 const { getOrSetCache, invalidateCache } = require("../../utils/cache");
@@ -112,9 +112,14 @@ exports.sharePost = async (req, res) => {
 
     // ✅ Emit socket to receiver
     const io = getIo();
+    // 2.2.6: send the readable caption (toObject() has the stored,
+    // encrypted text) and remember the id so "sendMessage" does not resend
+    const sharedPayload = newMessage.toObject();
+    sharedPayload.message = newMessage.decryptedMessage;
     io.to(receiver.toString()).emit("newMessage", {
-      message: newMessage.toObject(),
+      message: sharedPayload,
     });
+    markEmitted(newMessage._id);
 
     return res.status(201).json({
       success: true,
@@ -305,6 +310,10 @@ exports.createMessage = async (req, res) => {
     };
     if (replyPreview) responsePayload.replyTo = replyPreview;
 
+    // 2.2.6: REST handled delivery (or held it back for a block): the
+    // app's later "sendMessage" must not relay a second copy, nor get round
+    // the block.
+    markEmitted(newMessage._id);
     if (!isBlocked) {
       io.to(receiver.toString()).emit("newMessage", {
         message: responsePayload,
@@ -1182,11 +1191,34 @@ exports.sendImageMessage = async (req, res) => {
       req.body.replyTo && mongoose.Types.ObjectId.isValid(req.body.replyTo)
         ? req.body.replyTo
         : null;
-    const senderUser = await User.findById(sender);
-    const receiverUser = await User.findById(receiver);
+    // 2.2.6 (security): the sender must be the signed-in user, like text
+    // messages. Before, anyone could send a photo in someone else's name.
+    if (!sender || String(sender) !== String(req.user._id)) {
+      return res.status(403).json({
+        success: false,
+        message: "Sender ID must match authenticated user",
+      });
+    }
+    // 2.2.6 (speed): both users in parallel, only the fields we need
+    const [senderUser, receiverUser] = await Promise.all([
+      User.findById(sender)
+        .select("firstName lastName fullName profilePicture blockedUsers")
+        .lean(),
+      User.findById(receiver).select("_id blockedUsers").lean(),
+    ]);
     if (!senderUser || !receiverUser) {
       return res.status(400).json({ message: "Sender or receiver not found" });
     }
+    // 2.2.6: same block rules as text messages
+    if ((receiverUser.blockedUsers || []).some((id) => String(id) === String(sender))) {
+      return res.status(403).json({
+        success: false,
+        message: "You are blocked by this user. Message cannot be sent.",
+      });
+    }
+    const imgBlocked = (senderUser.blockedUsers || []).some(
+      (id) => String(id) === String(receiver),
+    );
     const cdnUrl = convertS3UrlToCDN(req.file.location);
     const newMessage = new Message({
       sender,
@@ -1225,16 +1257,34 @@ exports.sendImageMessage = async (req, res) => {
     // Emit real-time message event
     const io = getIo();
     const imgPayload = newMessage.toObject();
+    imgPayload.message = "Image"; // 2.2.6: readable text, not the stored cipher
     if (imgReplyPreview) imgPayload.replyTo = imgReplyPreview;
 
-    io.to(receiver.toString()).emit("newMessage", {
-      message: imgPayload,
-      sender: {
-        _id: senderUser._id,
-        fullName: senderUser.fullName,
-        profilePicture: senderUser.profilePicture,
-      },
-    });
+    const imgSenderName =
+      senderUser.fullName ||
+      [senderUser.firstName, senderUser.lastName].filter(Boolean).join(" ");
+    markEmitted(newMessage._id); // see createMessage
+    if (!imgBlocked) {
+      io.to(receiver.toString()).emit("newMessage", {
+        message: imgPayload,
+        sender: {
+          _id: senderUser._id,
+          fullName: imgSenderName,
+          profilePicture: senderUser.profilePicture,
+        },
+      });
+      // 2.2.6: photo messages had no push at all; same push as text
+      sendPushToUsers([receiver], {
+        title: imgSenderName || "New message",
+        body: "📷 Photo",
+        data: {
+          type: "chat",
+          senderId: String(sender),
+          senderName: imgSenderName || "",
+          conversationId: "",
+        },
+      });
+    }
     res.status(201).json({
       message: "Image sent successfully",
       data: imgPayload,

@@ -129,4 +129,9 @@ rojgarSchema.post("save", async function (doc) {
   }
 });
 
+// 2.2.7 build 80: Explore job search and the jobs list sort newest first;
+// without this index MongoDB sorted every job in memory (measured: 2,000
+// jobs examined per search, 88 with the index). See reports/search-tests.md.
+rojgarSchema.index({ createdAt: -1 });
+
 module.exports = mongoose.model("Rojgar", rojgarSchema);
