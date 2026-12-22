@@ -1,5 +1,10 @@
 // Shrinks post videos after upload, so Home and Minis stream smaller files.
 //
+// ✅ NEW: after the copies it also cuts the video into HLS chunks (4 s,
+// 360p/540p/720p/1080p, utils/videoHls.js) and saves the playlist as
+// media[i].hls; the web player streams those and adapts quality to the
+// connection. Set VIDEO_HLS=off to skip it.
+//
 // ✅ CHANGED (2.2.0, items 30 + 45): the main copy is now up to 1080p (was
 // 720p) so videos look sharp; it is never upscaled, and a video that is
 // already 1080p or smaller keeps its size (only re-encoded if that saves at
@@ -27,6 +32,13 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs").promises;
 const { spawn } = require("child_process");
+const {
+  planHls,
+  hlsPrefixFor,
+  listFiles,
+  contentTypeFor,
+  MASTER_NAME,
+} = require("./videoHls");
 
 // Main copy: up to 1080p (2160x3840 -> 1080x1920). Never upscaled.
 const MAIN_PROFILE = {
@@ -62,6 +74,9 @@ const FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
 const FIND_POST_DELAYS_MS = [2000, 8000, 20000, 30000];
 const TMP_PREFIX = "vshrink_";
 const COPY_SUFFIX = MAIN_PROFILE.suffix;
+const HLS_DIR_SUFFIX = "_hls";
+const hlsEnabled = () =>
+  String(process.env.VIDEO_HLS || "").toLowerCase() !== "off";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const mb = (bytes) => (bytes / 1024 / 1024).toFixed(1);
@@ -199,6 +214,11 @@ const createVideoShrinker = ({
   uploadFile,
   // optional: setMobileCopy(postUrl, url720) -> number of posts changed
   setMobileCopy = null,
+  // optional, for HLS (utils/videoHls.js); without them no HLS is made:
+  //   uploadHlsDir(localDir, prefix) -> public url of the master playlist
+  //   setPostsHls(videoUrls, hlsUrl) -> number of posts changed
+  uploadHlsDir = null,
+  setPostsHls = null,
   tmpDir = os.tmpdir(),
   findPostDelays = FIND_POST_DELAYS_MS,
   log = console,
@@ -227,7 +247,49 @@ const createVideoShrinker = ({
         mobile = { failed: err.message };
       }
     }
-    return { ...main, mobile };
+    // HLS chunks, cut from the original (best quality). A failure here never
+    // undoes the MP4 copies: the post just keeps playing those.
+    let hls = { skipped: "off" };
+    if (uploadHlsDir && setPostsHls && hlsEnabled()) {
+      try {
+        hls = await makeHls(job, info, [job.originalUrl, main.copyUrl]);
+      } catch (err) {
+        log.warn(`⚠️ HLS failed for ${job.key}: ${err.message}`);
+        hls = { failed: err.message };
+      }
+    }
+    return { ...main, mobile, hls };
+  };
+
+  // Cuts the video into HLS chunks, uploads them and saves the playlist
+  // address on the posts that use the original or the main copy.
+  const makeHls = async ({ inPath, key }, info, videoUrls) => {
+    const plan = planHls(info);
+    if (plan.skip) {
+      log.log(`🎬 HLS skipped (${plan.skip}): ${key}`);
+      return { skipped: plan.skip };
+    }
+    const outDir = `${inPath}${HLS_DIR_SUFFIX}`;
+    try {
+      const started = Date.now();
+      const { code, stderr } = await run(
+        ffmpegPath,
+        plan.args(inPath, outDir),
+        FFMPEG_TIMEOUT_MS,
+      );
+      if (code !== 0) {
+        throw new Error(`ffmpeg exited ${code}: ${stderr.slice(-300)}`);
+      }
+      await plan.writeMaster(outDir);
+      const hlsUrl = await uploadHlsDir(outDir, hlsPrefixFor(key));
+      const updated = await setPostsHls(videoUrls.filter(Boolean), hlsUrl);
+      log.log(
+        `🎬 HLS ready (${plan.rungs.map((r) => r.short || "src").join("/")}) in ${Math.round((Date.now() - started) / 1000)}s, ${updated} post(s): ${hlsUrl}`,
+      );
+      return { hlsUrl, updated };
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
   };
 
   // 720p copy for mobile data, saved as media[i].url720.
@@ -387,6 +449,15 @@ const makePostStore = (Post) => ({
     );
     return result.modifiedCount;
   },
+  // ✅ NEW: HLS playlist for the video (original or main copy url)
+  setPostsHls: async (videoUrls, hlsUrl) => {
+    const result = await Post.updateMany(
+      { "media.url": { $in: videoUrls } },
+      { $set: { "media.$[m].hls": hlsUrl } },
+      { arrayFilters: [{ "m.url": { $in: videoUrls } }], timestamps: false },
+    );
+    return result.modifiedCount;
+  },
 });
 
 // Temp files left by a restart in the middle of a job.
@@ -397,11 +468,46 @@ const removeStaleTempFiles = async (dir) => {
       if (!name.startsWith(TMP_PREFIX)) continue;
       const file = path.join(dir, name);
       const stat = await fs.stat(file).catch(() => null);
-      if (stat && stat.mtimeMs < cutoff) await fs.unlink(file).catch(() => {});
+      if (stat && stat.mtimeMs < cutoff) {
+        // HLS output is a folder, everything else a file
+        await fs.rm(file, { recursive: true, force: true }).catch(() => {});
+      }
     }
   } catch (err) {
     // Not important.
   }
+};
+
+// Uploads every chunk and playlist of one video, a few at a time, and returns
+// the CDN address of the master playlist. Also used by
+// scripts/backfill-post-media.js.
+const uploadHlsDirToS3 = async (dir, prefix) => {
+  const { s3Client, PutObjectCommand } = require("../config/s3Config");
+  const { convertS3UrlToCDN } = require("./s3Utils");
+  const files = await listFiles(dir);
+  const putOne = async (rel) =>
+    s3Client.send(
+      new PutObjectCommand({
+        Bucket: process.env.AWS_BUCKET_NAME,
+        Key: prefix + rel,
+        Body: await fs.readFile(path.join(dir, rel)),
+        ContentType: contentTypeFor(rel),
+        CacheControl: "public, max-age=31536000, immutable",
+      }),
+    );
+  // Chunks first, playlists last: a playlist never points at a missing chunk
+  const order = [
+    ...files.filter((f) => !f.endsWith(".m3u8")),
+    ...files.filter((f) => f.endsWith(".m3u8") && !f.endsWith(MASTER_NAME)),
+    ...files.filter((f) => f.endsWith(MASTER_NAME)),
+  ];
+  const PARALLEL = 4;
+  for (let i = 0; i < order.length; i += PARALLEL) {
+    await Promise.all(order.slice(i, i + PARALLEL).map(putOne));
+  }
+  return convertS3UrlToCDN(
+    `https://${process.env.AWS_BUCKET_NAME}.s3.${process.env.AWS_REGION}.amazonaws.com/${prefix}${MASTER_NAME}`,
+  );
 };
 
 let defaultShrinker = null;
@@ -415,6 +521,7 @@ const getDefaultShrinker = () => {
   defaultShrinker = createVideoShrinker({
     ffmpegPath: require("@ffmpeg-installer/ffmpeg").path,
     ...makePostStore(Post),
+    uploadHlsDir: uploadHlsDirToS3,
     uploadFile: async (file, key) => {
       await s3Client.send(
         new PutObjectCommand({
@@ -456,6 +563,8 @@ module.exports = {
   planShrink,
   planMobileCopy,
   parseProbe,
+  run,
+  uploadHlsDirToS3,
   MAIN_PROFILE,
   MOBILE_PROFILE,
 };

@@ -55,6 +55,13 @@ const postSchema = new mongoose.Schema(
         medium: { type: String }, // ≈720 px wide (feed on mobile data)
         large: { type: String }, // ≤1080 px wide (full screen)
         url720: { type: String }, // videos: 720p copy for mobile data
+        // Videos: HLS master playlist (4 s chunks, 360p–1080p) made by the
+        // background video job; the web streams it and adapts the quality
+        hls: { type: String },
+        // Why scripts/backfill-post-media.js could not make the image sizes /
+        // HLS (e.g. "HDR video", "file missing"), so reruns skip it
+        variantsSkipped: { type: String },
+        hlsSkipped: { type: String },
       },
     ],
     isBoosted: {

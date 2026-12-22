@@ -383,6 +383,32 @@ const registerFinalUser = asyncHandler(async (req, res) => {
     signupUsername = check.username;
   }
 
+  // Reject impossible or future business incorporation dates ("D Month YYYY")
+  if (accountType === "business" && businessDate) {
+    const MONTHS = ["january", "february", "march", "april", "may", "june", "july",
+      "august", "september", "october", "november", "december"];
+    const [d, m, y] = String(businessDate).trim().split(/\s+/);
+    const day = Number(d);
+    const monthIdx = MONTHS.indexOf(String(m || "").toLowerCase());
+    const year = Number(y);
+    let valid;
+    if (monthIdx !== -1) {
+      // Web format: strict calendar check (catches 31 February etc.)
+      const date = new Date(year, monthIdx, day);
+      valid =
+        Number.isInteger(day) && Number.isInteger(year) &&
+        date.getFullYear() === year && date.getMonth() === monthIdx &&
+        date.getDate() === day && date <= new Date();
+    } else {
+      // Other clients (e.g. ISO strings from the app): must parse and not be in the future
+      const date = new Date(businessDate);
+      valid = !Number.isNaN(date.getTime()) && date <= new Date();
+    }
+    if (!valid) {
+      return errorResponse(res, "Invalid business incorporation date", 400);
+    }
+  }
+
   // Duplicate check only against accountType "user"
   if (accountType === "user") {
     const orConditions = [];
