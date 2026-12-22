@@ -35,6 +35,26 @@ const { authMiddleware } = require("../../middlewares/authMiddlewares");
 const router = express.Router();
 
 router.use(authMiddleware);
+
+// 2.2.7 build 80: only the profile's owner (or an admin) may change or delete
+// a biodata. Before, any signed-in user could edit or delete anyone's.
+const { VyavahikBiodata: VyavahikBiodataModel } = require("../../model/Matrimonial/VyavahikBiodata");
+const { isSelf } = require("../../utils/ownership");
+const biodataOwner = async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    if (!require("mongoose").Types.ObjectId.isValid(String(id))) {
+      return res.status(400).json({ success: false, message: "Invalid biodata id" });
+    }
+    const doc = await VyavahikBiodataModel.findById(id).select("userId").lean();
+    if (!doc) return res.status(404).json({ success: false, message: "Biodata not found" });
+    const role = req.user && req.user.role;
+    if (role === "admin" || role === "superadmin" || isSelf(req, doc.userId)) return next();
+    return res.status(403).json({ success: false, message: "You can only change your own biodata" });
+  } catch (e) {
+    return next(e);
+  }
+};
 // Check if user has a biodata
 router.get("/check-status", checkUserBiodata);
 // ✅ Login user ki profiles (max 3) — /:id se PEHLE
@@ -60,8 +80,8 @@ router.get("/get/:id", getBiodataById);
 router.post("/like/:targetId", likeProfile);
 router.get("/liked", getLikedProfiles);
 // Update a biodata by ID
-router.put("/:id", updateBiodata);
-router.put("/images/:id", upload.biodataImageUpload, updateBiodataImages);
+router.put("/:id", biodataOwner, updateBiodata);
+router.put("/images/:id", biodataOwner, upload.biodataImageUpload, updateBiodataImages);
 router.post("/interest/:targetId", sendInterest);
 // ✅ Galti se bheja (pending) interest wapas lo
 router.delete("/interest/:targetId", withdrawInterest);
@@ -71,7 +91,7 @@ router.get("/interests/received", getReceivedInterests);
 // Get a single biodata by ID
 router.get("/:id", getBiodata);
 router.get("/user/:userId", getBiodataByUserId);
-router.delete("/delete/:id", deleteBiodata);
+router.delete("/delete/:id", biodataOwner, deleteBiodata);
 router.delete("/unlike/:targetId", unlikeProfile);
 // Get all biodatas
 router.get("/", getAllBiodatas);

@@ -108,6 +108,7 @@ const panchangRoutes = require("./routes/Panchang/PanchangRoute");
 
 const jainItihasRoutes = require("./routes/jainItihasRoutes");
 const storyRoutes = require("./routes/SocialMediaRoutes/storyRoutes");
+const searchRoutes = require("./routes/searchRoutes"); // ✅ NEW (2.2.0): Explore search
 const notificationRoutes = require("./routes/SocialMediaRoutes/notificationRoutes");
 const govtYojanaRoutes = require("./routes/govtYojanaRoutes");
 const hierarchicalSanghRoutes = require("./routes/SanghRoutes/hierarchicalSanghRoute");
@@ -152,6 +153,7 @@ const cartRoutes = require("./routes/VyaparRoutes/Cartroutes");
 const orderRoutes = require("./routes/VyaparRoutes/Orderroutes");
 const wishlistRoutes = require("./routes/VyaparRoutes/Wishlistroutes");
 const scoreRoutes = require("./routes/ScoreRoutes/scoreRoutes");
+const gameRoutes = require("./routes/GameRoutes/gameRoutes"); // mini games: points + leaderboard
 const tirthBookingRoutes = require("./routes/TirthRoutes/Tirthbookingroutes");
 const tirthBhojanRoutes = require("./routes/TirthRoutes/tirthBhojanRoutes");
 const tirthPujaRoutes = require("./routes/TirthRoutes/tirthPujaRoutes");
@@ -253,6 +255,7 @@ app.use("/api/friendship", authMiddleware, friendshipRoutes);
 app.use("/api/posts", postRoutes);
 app.use("/api/share", shareRoutes); // ✅ NEW: public share page + link preview meta
 app.use("/api/stories", storyRoutes);
+app.use("/api/search", authMiddleware, searchRoutes); // ✅ NEW (2.2.0)
 app.use("/api/notification", authMiddleware, notificationRoutes);
 app.use("/api/messages", authMiddleware, messageRoutes);
 app.use("/api/group", authMiddleware, groupChatRoutes);
@@ -317,6 +320,8 @@ app.use("/api/applications", authMiddleware, panchApplicationRoutes);
 app.use("/api/panch-posts", authMiddleware, panchPostRoutes);
 app.use("/api/locations", locationRoutes);
 app.use("/api/inqury", inquiryRoutes);
+// mini games (before the /api catch-all router, which runs auth again)
+app.use("/api/games", authMiddleware, gameRoutes);
 app.use("/api", projectRoutes);
 app.use("/api/score", scoreRoutes);
 

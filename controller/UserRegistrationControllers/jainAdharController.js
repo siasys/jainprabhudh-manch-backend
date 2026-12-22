@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const JainAadhar = require("../../model/UserRegistrationModels/jainAadharModel");
 const User = require("../../model/UserRegistrationModels/userModel");
 const HierarchicalSangh = require("../../model/SanghModels/hierarchicalSanghModel");
@@ -1345,7 +1346,7 @@ const sendSharavakOtp = asyncHandler(async (req, res) => {
   const smsNumber = dbNumber;
 
   // Generate 6-digit OTP
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  const code = crypto.randomInt(100000, 1000000).toString();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
 
   try {
@@ -1421,7 +1422,7 @@ const resendSharavakOtp = asyncHandler(async (req, res) => {
     }
 
     // Generate new 6-digit OTP
-    const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const newCode = crypto.randomInt(100000, 1000000).toString();
     const newExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins expiry
 
     // Update record with new code & expiry, reset verification
@@ -1501,7 +1502,7 @@ const verifySharavakOtp = asyncHandler(async (req, res) => {
 const sendEmailVerificationOtp = async (req, res) => {
   const { email, name } = req.body;
   if (!email) return errorResponse(res, "Email is required", 400);
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  const code = crypto.randomInt(100000, 1000000).toString();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
   try {
     await sendVerificationEmail(email, name || "User", code);
@@ -1554,7 +1555,7 @@ const resendEmailVerificationOtp = async (req, res) => {
       return errorResponse(res, "No OTP request found for this email", 404);
     }
     // Generate new OTP code
-    const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const newCode = crypto.randomInt(100000, 1000000).toString();
     const newExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes expiry
 
     // Update record with new code and expiry, reset verification status
@@ -1751,7 +1752,7 @@ const getAllApplications = asyncHandler(async (req, res) => {
     const filter = {};
 
     if (search && search.trim() !== "") {
-      filter.name = { $regex: search.trim(), $options: "i" };
+      filter.name = { $regex: escapeRegex(search.trim()), $options: "i" };
     }
 
     if (level && level.trim() !== "") {
@@ -2848,9 +2849,9 @@ const checkApplicationDuplicate = asyncHandler(async (req, res) => {
     }
 
     // 🔹 Regex
-    const nameRegex = new RegExp(`^${name.trim()}$`, "i");
+    const nameRegex = new RegExp(`^${escapeRegex(String(name).trim())}$`, "i");
     const fatherRegex = fatherName
-      ? new RegExp(`^${fatherName.trim()}$`, "i")
+      ? new RegExp(`^${escapeRegex(String(fatherName).trim())}$`, "i")
       : null;
 
     // 🔹 DOB as Date (IMPORTANT)

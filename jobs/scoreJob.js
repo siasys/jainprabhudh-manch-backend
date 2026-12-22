@@ -7,6 +7,8 @@ const {
   getPreviousMonth,
 } = require("../services/scoreService");
 const { CRON } = require("../config/scoreConfig");
+const { getCurrentYear } = require("../services/scoreService");
+const memoCache = require("../utils/memoCache");
 
 /**
  * scoreJob.js
@@ -38,6 +40,8 @@ const safeRun = async (label, fn) => {
   try {
     console.log(`[scoreJob] ▶ ${label} — shuru`);
     const result = await fn();
+    // naya score aaya → leaderboard / rank ka 3-min cache turant saaf
+    memoCache.clearPrefix("score:");
     const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
     console.log(`[scoreJob] ✅ ${label} — done (${secs}s)`, result || "");
     return result;
@@ -93,7 +97,7 @@ const scheduleScoreJobs = () => {
     CRON.yearly, // '30 0 1 1 *'
     () =>
       safeRun("YEARLY snapshot", async () => {
-        const year = new Date().getFullYear() - 1;
+        const year = getCurrentYear() - 1; // IST calendar
         return runYearlyScore(year);
       }),
     { scheduled: true, timezone: TZ },

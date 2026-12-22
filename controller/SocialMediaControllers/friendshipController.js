@@ -21,17 +21,33 @@ const getBlockedUsersList = async (userId) => {
 
 // Follow a user (Modified with User Model Friends Array)
 const followUser = asyncHandler(async (req, res) => {
-    const { followerId, followingId, followStatus } = req.body;
+    const { followerId, followingId } = req.body;
+    if (!followingId || String(followerId) === String(followingId)) {
+        return res.status(400).json({ message: 'You cannot follow this account' });
+    }
     // Check if the friendship already exists
     const existingFriendship = await Friendship.findOne({ follower: followerId, following: followingId });
     if (existingFriendship) {
-        return res.status(400).json({ message: 'Already following this user' });
+        // 2.2.8: the app shows the real state (Followed / Requested)
+        return res.status(400).json({
+            message: 'Already following this user',
+            friendship: existingFriendship,
+        });
     }
+    // 2.2.8: the server decides, not the app: a private account always gets a
+    // request ('pending'), a public one a follow. Before, the status came from
+    // the request body, so a follow from a post or a list (which sent none)
+    // skipped the request on private accounts.
+    const target = await User.findById(followingId).select('privacy').lean();
+    if (!target) {
+        return res.status(404).json({ message: 'User not found' });
+    }
+    const followStatus = target.privacy === 'private' ? 'pending' : 'following';
     // Create new friendship
     const newFriendship = await Friendship.create({
         follower: followerId,
         following: followingId,
-       followStatus: followStatus || 'following'
+        followStatus,
     });
     // Add following user to follower's friends list
     await User.findByIdAndUpdate(followerId, {
@@ -50,7 +66,7 @@ const followUser = asyncHandler(async (req, res) => {
 const getFollowRequests = asyncHandler(async (req, res) => {
     const { userId } = req.params;
     const requests = await Friendship.find({ following: userId, followStatus: 'following' })
-        .populate('follower', 'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName');
+        .populate('follower', 'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus');
     res.json({ success: true, requests });
 });
 
@@ -117,7 +133,7 @@ const getFollowers = asyncHandler(async (req, res) => {
     const followers = await Friendship.find({ following: userId })
       .populate(
         'follower',
-        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName'
+        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus'
       );
 
     // ⭐ Filter users who are blocked OR who blocked you
@@ -137,6 +153,8 @@ const getFollowers = asyncHandler(async (req, res) => {
           lastName: follower.lastName,
           fullName: follower.fullName,
           profilePicture: follower.profilePicture,
+          username: follower.username,
+          jainAadharStatus: follower.jainAadharStatus,
           followStatus: f.followStatus,
           accountType: follower.accountType,
           businessName: follower.businessName,
@@ -172,7 +190,7 @@ const getFollowing = asyncHandler(async (req, res) => {
     const following = await Friendship.find({ follower: userId })
       .populate(
         'following',
-        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName'
+        'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus'
       );
 
     const validFollowing = following.filter(f => f.following);
@@ -193,6 +211,8 @@ const getFollowing = asyncHandler(async (req, res) => {
           lastName: user.lastName,
           fullName: user.fullName,
           profilePicture: user.profilePicture,
+          username: user.username,
+          jainAadharStatus: user.jainAadharStatus,
           followStatus: f.followStatus,
           accountType: user.accountType,
           businessName: user.businessName,

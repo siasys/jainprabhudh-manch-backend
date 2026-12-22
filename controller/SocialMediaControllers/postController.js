@@ -1,4 +1,5 @@
 const Post = require("../../model/SocialMediaModels/postModel");
+const { escapeRegex } = require("../../utils/searchQuery");
 const User = require("../../model/UserRegistrationModels/userModel");
 const UserInterest = require("../../model/SocialMediaModels/UserInterest");
 const { recordSignal, WEIGHTS: SIGNAL } = require("../../utils/interest");
@@ -27,6 +28,8 @@ const Block = require("../../model/Block User/Block");
 const { moderateImage } = require("../../utils/moderation");
 const BoostPlan = require("../../model/BoostPlan/BoostPlan");
 const mongoose = require("mongoose");
+const ContentView = require("../../model/SocialMediaModels/ContentView");
+const { parseVisibility } = require("../../utils/visibility");
 
 // const createPost = [
 //   upload.postMediaUpload,
@@ -638,6 +641,8 @@ const createPost = [
       pollQuestion,
       pollOptions,
       pollDuration,
+      // ✅ NEW: poll creator can allow selecting more than one option
+      allowMultiple: allowMultipleRaw,
       // ✅ NEW: Location, Tagged Users, Collaborators
       location: locationRaw,
       taggedUsers: taggedUsersRaw,
@@ -684,7 +689,12 @@ const createPost = [
     if (req.files?.image) {
       for (const file of req.files.image) {
         const cdnUrl = convertS3UrlToCDN(file.location);
-        media.push({ url: cdnUrl, type: "image" });
+        // ✅ NEW (2.2.0): small/medium/large copies when the upload made them
+        const sizes = {};
+        ["small", "medium", "large"].forEach((k) => {
+          if (file.variants?.[k]) sizes[k] = convertS3UrlToCDN(file.variants[k]);
+        });
+        media.push({ url: cdnUrl, type: "image", ...sizes });
       }
     }
 
@@ -841,6 +851,8 @@ const createPost = [
       postData.pollQuestion = pollQuestion;
       postData.pollOptions = parsedPollOptionsArray;
       postData.pollDuration = pollDuration;
+      postData.allowMultiple =
+        allowMultipleRaw === true || String(allowMultipleRaw) === "true";
       postData.pollVotes = parsedPollOptionsArray.reduce((acc, _, i) => {
         acc[i] = [];
         return acc;
@@ -882,6 +894,11 @@ const createPost = [
     } catch (e) {
       console.log("⚠️ scheduledAt parse skipped:", e.message);
     }
+
+    // ✅ NEW: Post privacy (public / followers / close_friends / only)
+    const { visibility, allowedUsers } = parseVisibility(req.body);
+    postData.visibility = visibility;
+    postData.allowedUsers = allowedUsers;
 
     const post = await Post.create(postData);
 
@@ -956,68 +973,127 @@ const createPost = [
 const voteOnPoll = async (req, res) => {
   try {
     const { postId } = req.params;
-    const { optionIndex, userId } = req.body;
+    const { optionIndex } = req.body;
+    // The voter is always the signed-in person (from the token), never a
+    // userId sent by the app, so nobody can vote or unvote for someone else.
+    const userId = req.user?._id || req.user?.id || req.body.userId;
 
-    if (optionIndex === undefined || !userId) {
+    if (optionIndex === undefined || optionIndex === null || !userId) {
       return res
         .status(400)
         .json({ message: "optionIndex and userId are required" });
     }
 
-    // Find post as a Mongoose document (no lean)
     const post = await Post.findById(postId).populate("sanghId", "_id name");
     if (!post) return res.status(404).json({ message: "Post not found" });
     if (post.postType !== "poll") {
       return res.status(400).json({ message: "This post is not a poll" });
     }
 
-    // Determine voterId (string)
-    const voterId =
-      post.type === "sangh" || post.type === "panch"
-        ? post.sanghId?._id?.toString()
-        : userId.toString();
+    const optIdx = Number(optionIndex);
+    if (
+      !Number.isInteger(optIdx) ||
+      optIdx < 0 ||
+      optIdx >= post.pollOptions.length
+    ) {
+      return res.status(400).json({ message: "Invalid option" });
+    }
+
+    // FIX (poll votes): every person has their own vote, Sangh/Panch posts
+    // too. Before, Sangh/Panch polls used the Sangh's id as the voter, so all
+    // members shared ONE vote and could not change or remove their own.
+    const voterId = userId.toString();
     if (!voterId)
       return res.status(400).json({ message: "Voter ID not found" });
 
-    // Ensure pollVotes map is initialized
+    // Make sure every option has a vote list
     if (!post.pollVotes) post.pollVotes = new Map();
     post.pollOptions.forEach((_, idx) => {
       const key = idx.toString();
       if (!post.pollVotes.has(key)) post.pollVotes.set(key, []);
     });
 
-    // Ensure votedUsers array exists and compare as strings
-    if (!post.votedUsers) post.votedUsers = [];
+    const keyOf = (i) => i.toString();
+    const hasVoteOn = (i) =>
+      (post.pollVotes.get(keyOf(i)) || []).some(
+        (v) => v.toString() === voterId,
+      );
+    const removeVoteFrom = (i) =>
+      post.pollVotes.set(
+        keyOf(i),
+        (post.pollVotes.get(keyOf(i)) || []).filter(
+          (v) => v.toString() !== voterId,
+        ),
+      );
 
-    // Convert to string for safe comparison
-    const voterIdStr = voterId.toString();
-    const votedUsersStr = post.votedUsers.map((id) => id.toString());
+    // Poll creator decides: one choice only, or several choices
+    const multi = post.allowMultiple === true;
+    let action;
 
-    // Only prevent double voting for the **same voter type**
-    const alreadyVoted =
-      post.type === "sangh" || post.type === "panch"
-        ? votedUsersStr.includes(voterIdStr) // sangh already voted
-        : votedUsersStr.includes(voterIdStr); // normal user already voted
-
-    if (alreadyVoted) {
-      return res.status(400).json({ message: "You have already voted" });
+    if (hasVoteOn(optIdx) && !multi) {
+      // Single choice: each person votes once. Tapping the option you
+      // already chose keeps that vote (nothing changes).
+      action = "unchanged";
+    } else if (hasVoteOn(optIdx)) {
+      // Multi choice: tapping a chosen option removes just that one
+      removeVoteFrom(optIdx);
+      action = "unvoted";
+    } else if (multi) {
+      post.pollVotes.get(keyOf(optIdx)).push(voterId);
+      action = "voted";
+    } else {
+      // Single choice: move the vote (change vote) to the new option
+      let changed = false;
+      post.pollOptions.forEach((_, i) => {
+        if (hasVoteOn(i)) {
+          removeVoteFrom(i);
+          changed = true;
+        }
+      });
+      post.pollVotes.get(keyOf(optIdx)).push(voterId);
+      action = changed ? "changed" : "voted";
     }
 
-    // Add vote
-    post.pollVotes.get(optionIndex.toString()).push(voterIdStr);
-    post.votedUsers.push(voterIdStr);
-
-    // Save updated post
-    await post.save();
-
-    // Recalculate poll results
-    const totalVotes = Object.values(post.pollVotes).reduce(
-      (sum, arr) => sum + arr.length,
-      0,
+    // votedUsers = everybody who currently has at least one vote
+    const anyVote = post.pollOptions.some((_, i) => hasVoteOn(i));
+    const others = (post.votedUsers || []).filter(
+      (id) => id.toString() !== voterId,
     );
+    post.votedUsers = anyVote ? [...others, voterId] : others;
+
+    // Save only the poll fields. A full post.save() re-validates the whole
+    // post and can fail on older posts, which made a vote change fail.
+    const pollVotesToSave = {};
+    post.pollOptions.forEach((_, i) => {
+      pollVotesToSave[keyOf(i)] = (post.pollVotes.get(keyOf(i)) || []).map(
+        (v) => new mongoose.Types.ObjectId(v.toString()),
+      );
+    });
+    await Post.updateOne(
+      { _id: post._id },
+      {
+        $set: {
+          pollVotes: pollVotesToSave,
+          votedUsers: post.votedUsers.map(
+            (v) => new mongoose.Types.ObjectId(v.toString()),
+          ),
+        },
+      },
+    );
+    try {
+      await redisClient.del(`post:${post._id}`);
+    } catch (_) {}
+
+    const votesObj = {};
+    let totalVotes = 0;
+    post.pollOptions.forEach((_, i) => {
+      const arr = (post.pollVotes.get(keyOf(i)) || []).map((v) => v.toString());
+      votesObj[i] = arr;
+      totalVotes += arr.length;
+    });
 
     const pollResults = post.pollOptions.map((option, idx) => {
-      const votes = post.pollVotes[idx.toString()]?.length || 0;
+      const votes = votesObj[idx].length;
       return {
         option,
         votes,
@@ -1027,7 +1103,15 @@ const voteOnPoll = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message: "Vote submitted successfully",
+      message:
+        action === "unvoted"
+          ? "Vote removed"
+          : action === "changed"
+            ? "Vote changed"
+            : "Vote submitted successfully",
+      action,
+      allowMultiple: multi,
+      pollVotes: votesObj,
       pollResults,
       totalVotes,
     });
@@ -1049,7 +1133,8 @@ const searchHashtags = async (req, res) => {
     }
 
     const hashtags = await Hashtag.find({
-      name: { $regex: `^${query.toLowerCase()}`, $options: "i" },
+      // escaped: "#c++" or "(" must not crash the search (was 500)
+      name: { $regex: `^${escapeRegex(query.trim().toLowerCase())}`, $options: "i" },
     })
       .sort({ count: -1 }) // most popular first
       .limit(10); // limit to top 10 suggestions
@@ -1066,8 +1151,9 @@ const getPostsByUser = asyncHandler(async (req, res) => {
   const { userId } = req.params; // Changed from req.query
 
   // ✅ FIX 2: Skip aur limit query params se lenge
-  const limit = parseInt(req.query.limit) || 10;
-  const skip = parseInt(req.query.skip) || 0;
+  // ⚡ (2.2.0, item 40) page size capped at 30
+  const limit = Math.min(parseInt(req.query.limit) || 10, 30);
+  const skip = Math.max(parseInt(req.query.skip) || 0, 0);
 
   if (!userId) {
     return res.status(400).json({ error: "User ID is required" });
@@ -1086,18 +1172,18 @@ const getPostsByUser = asyncHandler(async (req, res) => {
     const posts = await Post.find({ user: userId })
       .populate(
         "user",
-        "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+        "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
       .populate({
         path: "comments.user",
         select:
-          "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+          "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       })
       .populate({
         path: "comments.replies.user",
         select:
-          "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+          "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       })
       .sort({ createdAt: -1 })
       .skip(skip)
@@ -1128,6 +1214,9 @@ const getPostsByUser = asyncHandler(async (req, res) => {
   }
 });
 
+const visibleCommentsOf = (post) =>
+  (post.comments || []).filter((c) => c && !c.isHidden && !c.isDeleted);
+
 const getPostById = asyncHandler(async (req, res) => {
   const { postId } = req.params;
 
@@ -1145,24 +1234,28 @@ const getPostById = asyncHandler(async (req, res) => {
       return await Post.findById(postId)
         .populate(
           "user",
-          "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+          "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
         )
         .populate({
           path: "comments.user",
           select:
-            "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+            "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
         })
         .populate({
           path: "comments.replies.user",
           model: "User",
           select:
-            "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+            "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
         })
         .populate("sanghId", "name sanghImage")
         .populate("panchId", "name sanghImage")
         .populate(
           "collaborators.user",
-          "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+          "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
+        )
+        .populate(
+          "taggedUsers",
+          "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
         );
     },
     3600,
@@ -1185,6 +1278,25 @@ const getPostById = asyncHandler(async (req, res) => {
     ? post.likes?.some((like) => like.toString() === userId.toString())
     : false;
 
+  // ✅ NEW (edit post): owner gets names of the "only share with" people
+  let ownerAllowedUsers = [];
+  if (
+    userId &&
+    post.user?._id?.toString() === userId.toString() &&
+    post.visibility === "only" &&
+    post.allowedUsers?.length
+  ) {
+    const people = await User.find({ _id: { $in: post.allowedUsers } })
+      .select("fullName businessName sadhuName tirthName accountType profilePicture")
+      .lean();
+    ownerAllowedUsers = people.map((u) => ({
+      _id: u._id,
+      id: u._id,
+      name: getDisplayName(u),
+      profilePicture: u.profilePicture,
+    }));
+  }
+
   res.json({
     id: post._id,
     _id: post._id,
@@ -1199,10 +1311,13 @@ const getPostById = asyncHandler(async (req, res) => {
     likeCount: post.likes.length,
     isLiked: hasUserLiked,
 
-    comments: post.comments.map((comment) => ({
+    // Comments hidden or deleted by an admin are not sent. Likes on comments
+    // and replies are sent so the app can show their counts.
+    comments: visibleCommentsOf(post).map((comment) => ({
       id: comment._id,
       _id: comment._id,
       text: comment.text,
+      likes: (comment.likes || []).map((id) => id.toString()),
       user: {
         id: comment.user?._id,
         _id: comment.user?._id,
@@ -1210,12 +1325,15 @@ const getPostById = asyncHandler(async (req, res) => {
         fullName: getDisplayName(comment.user),
         avatar: comment.user?.profilePicture,
         profilePicture: comment.user?.profilePicture,
+        username: comment.user?.username,
+        jainAadharStatus: comment.user?.jainAadharStatus,
       },
       createdAt: comment.createdAt,
-      replies: comment.replies.map((reply) => ({
+      replies: (comment.replies || []).map((reply) => ({
         id: reply._id,
         _id: reply._id,
         text: reply.text,
+        likes: (reply.likes || []).map((id) => id.toString()),
         user: {
           id: reply.user?._id,
           _id: reply.user?._id,
@@ -1223,12 +1341,24 @@ const getPostById = asyncHandler(async (req, res) => {
           fullName: getDisplayName(reply.user),
           avatar: reply.user?.profilePicture,
           profilePicture: reply.user?.profilePicture,
+          username: reply.user?.username,
+          jainAadharStatus: reply.user?.jainAadharStatus,
         },
         createdAt: reply.createdAt,
       })),
     })),
 
-    commentCount: post.comments.length,
+    // Comments + replies, without hidden ones (same count the app shows).
+    commentCount: visibleCommentsOf(post).reduce(
+      (n, c) => n + 1 + (c.replies?.length || 0),
+      0,
+    ),
+    // Views: only the owner gets them (likes and comments are public).
+    // (checked against the signed-in viewer, not ?userId, which anyone can send)
+    ...(req.viewer?._id &&
+    String(post.user?._id || post.user) === String(req.viewer._id)
+      ? { viewCount: post.viewCount || 0 }
+      : {}),
 
     userId: post.user?._id,
     userName: getDisplayName(post.user),
@@ -1240,6 +1370,8 @@ const getPostById = asyncHandler(async (req, res) => {
           id: post.user._id,
           fullName: getDisplayName(post.user),
           profilePicture: post.user.profilePicture,
+          username: post.user.username,
+          jainAadharStatus: post.user.jainAadharStatus,
           accountType: post.user.accountType,
           businessName: post.user.businessName,
           sadhuName: post.user.sadhuName,
@@ -1260,6 +1392,8 @@ const getPostById = asyncHandler(async (req, res) => {
                 lastName: c.user.lastName,
                 fullName: getDisplayName(c.user),
                 profilePicture: c.user.profilePicture,
+                username: c.user.username,
+                jainAadharStatus: c.user.jainAadharStatus,
                 accountType: c.user.accountType,
                 businessName: c.user.businessName,
                 sadhuName: c.user.sadhuName,
@@ -1283,6 +1417,24 @@ const getPostById = asyncHandler(async (req, res) => {
     pollVotes: post.pollVotes || {},
     votedUsers: post.votedUsers || [],
     pollDuration: post.pollDuration,
+    allowMultiple: post.allowMultiple === true,
+    postLocation: post.postLocation || null,
+    // ✅ NEW (edit post): tagged people, who can see it, edited time
+    taggedUsers: Array.isArray(post.taggedUsers)
+      ? post.taggedUsers
+          .filter((u) => u && u._id)
+          .map((u) => ({
+            _id: u._id,
+            id: u._id,
+            fullName: getDisplayName(u),
+            profilePicture: u.profilePicture,
+            username: u.username,
+          }))
+      : [],
+    visibility: post.visibility || "public",
+    // the "only these people" list is shown to the owner only
+    allowedUsers: ownerAllowedUsers,
+    editedAt: post.editedAt || null,
 
     createdAt: post.createdAt,
   });
@@ -1649,7 +1801,9 @@ const getAllPosts = async (req, res) => {
     // Ab ek saath -> 1 round trip. Result bilkul same.
     // ============================================================
     const [user, blockRels, reportDocs] = await Promise.all([
-      User.findById(userId).lean(),
+      // ⚡ (2.2.0, item 40) only `location` is used below — no need to load
+      // the whole user (likedPosts, activity, ... can be very large)
+      User.findById(userId).select("location").lean(),
       Block.find({
         $or: [{ blocker: userId }, { blocked: userId }],
       }).lean(),
@@ -1715,7 +1869,7 @@ const getAllPosts = async (req, res) => {
           populate: {
             path: "user",
             select:
-              "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus",
+              "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus username jainAadharStatus",
           },
         })
         .lean(),
@@ -1738,16 +1892,16 @@ const getAllPosts = async (req, res) => {
     let normalPosts = await Post.find(normalQuery)
       .populate(
         "user",
-        "firstName lastName fullName profilePicture accountStatus accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountStatus accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
       .populate(
         "collaborators.user",
-        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate(
         "taggedUsers",
-        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .sort({ createdAt: -1 })
       .limit(fetchLimit) // ✅ updated only
@@ -2296,8 +2450,8 @@ const getAllVideoPosts = async (req, res) => {
 
     // ⚡ PERF BATCH 1: user + blocked + reported PARALLEL (pehle 3 serial round trips)
     const [user, blockRels, reportDocs] = await Promise.all([
-      // 1️⃣ Find user
-      User.findById(userId).lean(),
+      // 1️⃣ Find user (⚡ 2.2.0: only `location` is used)
+      User.findById(userId).select("location").lean(),
       // 2️⃣ Blocked users
       Block.find({
         $or: [{ blocker: userId }, { blocked: userId }],
@@ -2339,17 +2493,17 @@ const getAllVideoPosts = async (req, res) => {
             {
               path: "user",
               select:
-                "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus",
+                "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus username jainAadharStatus",
             },
             {
               path: "collaborators.user",
               select:
-                "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+                "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
             },
             {
               path: "taggedUsers",
               select:
-                "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+                "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
             },
           ],
         })
@@ -2359,7 +2513,10 @@ const getAllVideoPosts = async (req, res) => {
       UserInterest.findOne({ user: userId }).lean(),
     );
     const likedVideoPostsPromise = guard(
-      Post.find({ likes: userId, "media.type": "video" }, { user: 1 }).lean(),
+      // ⚡ (2.2.0) capped like the Home feed: only used for the creator-affinity bonus
+      Post.find({ likes: userId, "media.type": "video" }, { user: 1 })
+        .limit(500)
+        .lean(),
     );
 
     // 4️⃣ NORMAL VIDEO POSTS
@@ -2382,17 +2539,17 @@ const getAllVideoPosts = async (req, res) => {
     let normalPosts = await Post.find(normalQuery)
       .populate(
         "user",
-        "firstName lastName fullName profilePicture accountStatus accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountStatus accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
       // ✅ NEW: Collaborators + Tagged users populate (Instagram-style co-authors + tag icon)
       .populate(
         "collaborators.user",
-        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate(
         "taggedUsers",
-        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .sort({ createdAt: -1 })
       .limit(limit)
@@ -2757,11 +2914,32 @@ const toggleLike = [
       return res.status(404).json({ message: "Post not found" });
     }
 
-    const isLiked = post.likes.includes(userId);
+    // 2.2.7 build 80: like / unlike is one atomic update. Before, two taps at
+    // the same moment both read "not liked", both pushed, and the post kept a
+    // duplicate like (plus two notifications). Side effects now run only when
+    // this request really changed the like.
+    const wasLiked = post.likes.some((id) => id.toString() === String(userId));
+    const updated = wasLiked
+      ? await Post.findOneAndUpdate(
+          { _id: postId, likes: userId },
+          { $pull: { likes: userId } },
+          { new: true, projection: { likes: 1 } },
+        )
+      : await Post.findOneAndUpdate(
+          { _id: postId, likes: { $ne: userId } },
+          { $addToSet: { likes: userId } },
+          { new: true, projection: { likes: 1 } },
+        );
+    const changed = !!updated;
+    post.likes = changed
+      ? updated.likes
+      : ((await Post.findById(postId, { likes: 1 }).lean()) || {}).likes || post.likes;
+    const isLiked = wasLiked;
 
-    if (isLiked) {
+    if (!changed) {
+      // another request already made this change: no second notification
+    } else if (isLiked) {
       // ---- Unlike ----
-      post.likes = post.likes.filter((id) => id.toString() !== userId);
 
       // ⚡ PERF: teeno kaam ek dusre pe depend nahi karte -> parallel
       await Promise.all([
@@ -2786,7 +2964,6 @@ const toggleLike = [
       });
     } else {
       // ---- Like ----
-      post.likes.push(userId);
       // Interest: like raises the post's hashtags, topics and creator.
       recordSignal(userId, {
         hashtags: post.hashtags,
@@ -2805,6 +2982,8 @@ const toggleLike = [
 
         // Notification create + socket (logic same)
         (async () => {
+          // 2.2.7 build 80: no notification when you like your own post
+          if (String(post.user?._id || post.user) === String(userId)) return;
           const notification = new Notification({
             senderId: userId,
             receiverId: post.user._id,
@@ -2821,7 +3000,7 @@ const toggleLike = [
       ]);
     }
 
-    await post.save();
+    // likes were written by the atomic update above (post.save() could write back a stale list)
     // ⚡ PERF: dono cache keys parallel clear
     await Promise.all([
       invalidateCache(`post:${postId}`),
@@ -2836,6 +3015,46 @@ const toggleLike = [
   }),
 ];
 // Save post → add to activity.saved
+// ✅ NEW: Minis "Interested" / "Not interested" feedback.
+// POST /posts/:postId/interest  { interested: true | false }
+// Teaches the recommendation feed (hashtags, topics, creator) for this user.
+// "Not interested" also hides this post from the user's feed (activity.notInterested).
+const setPostInterest = asyncHandler(async (req, res) => {
+  const { postId } = req.params;
+  const userId = req.user._id;
+  const raw = req.body?.interested;
+  const interested = raw === true || raw === "true" || raw === 1 || raw === "1";
+
+  if (!mongoose.Types.ObjectId.isValid(postId)) {
+    return res.status(400).json({ success: false, message: "Invalid post id" });
+  }
+  const post = await Post.findById(postId).select("hashtags user").lean();
+  if (!post) {
+    return res.status(404).json({ success: false, message: "Post not found" });
+  }
+
+  recordSignal(userId, {
+    hashtags: post.hashtags,
+    creatorId: post.user,
+    weight: interested ? SIGNAL.save : -SIGNAL.save,
+  });
+
+  await User.updateOne(
+    { _id: userId },
+    interested
+      ? { $pull: { notInterestedPosts: post._id } }
+      : { $addToSet: { notInterestedPosts: post._id } },
+  );
+
+  res.status(200).json({
+    success: true,
+    interested,
+    message: interested
+      ? "We'll show you more like this"
+      : "We'll show you fewer posts like this",
+  });
+});
+
 const toggleSavePost = asyncHandler(async (req, res) => {
   const { postId } = req.params;
   const userId = req.user.id;
@@ -2896,14 +3115,59 @@ const getLikedUsers = asyncHandler(async (req, res) => {
   const post = await Post.findById(postId).populate({
     path: "likes",
     select:
-      "fullName profilePicture businessName accountType sadhuName tirthName",
+      "fullName profilePicture businessName accountType sadhuName tirthName username jainAadharStatus",
   });
 
   if (!post) {
     return res.status(404).json({ message: "Post not found" });
   }
 
-  res.status(200).json({ users: post.likes });
+  // One row per person (old data can list someone twice).
+  const seen = new Set();
+  const users = (post.likes || []).filter((u) => {
+    const id = String(u?._id || u);
+    if (!u || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  res.status(200).json({ users, total: users.length });
+});
+
+// GET /posts/:postId/viewers — who saw the post (owner only).
+// From ContentView (one row per person, kept 90 days). Newest first.
+const getPostViewers = asyncHandler(async (req, res) => {
+  const { postId } = req.params;
+  if (!mongoose.isValidObjectId(postId)) {
+    return res.status(400).json({ message: "Invalid post id" });
+  }
+  const post = await Post.findById(postId, { user: 1, viewCount: 1 }).lean();
+  if (!post) return res.status(404).json({ message: "Post not found" });
+  const me = String(req.user?._id || req.user?.id || "");
+  if (String(post.user) !== me) {
+    return res
+      .status(403)
+      .json({ message: "Only the owner can see who viewed this post" });
+  }
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+  const filter = { post: post._id, user: { $ne: post.user } };
+  const [total, rows] = await Promise.all([
+    ContentView.countDocuments(filter),
+    ContentView.find(filter, { user: 1, lastSeenAt: 1 })
+      .sort({ lastSeenAt: -1 })
+      .limit(limit)
+      .populate(
+        "user",
+        "fullName firstName lastName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
+      )
+      .lean(),
+  ]);
+  res.status(200).json({
+    total,
+    viewCount: post.viewCount || 0,
+    users: rows
+      .filter((r) => r.user)
+      .map((r) => ({ user: r.user, lastSeenAt: r.lastSeenAt })),
+  });
 });
 // Unlike a post
 const unlikePost = asyncHandler(async (req, res) => {
@@ -3078,69 +3342,205 @@ const sharePost = asyncHandler(async (req, res) => {
   });
 });
 const editPost = asyncHandler(async (req, res) => {
-  const { userId, caption, image } = req.body;
+  // Owner-only edit of a post or Mini: caption, location, tagged people,
+  // collaborators and who can see it. Only the fields that are sent change.
   const { postId } = req.params;
   try {
+    const me = (req.user?._id || req.user?.id || "").toString();
+    if (!me) return res.status(401).json({ error: "Not signed in" });
+    if (!mongoose.Types.ObjectId.isValid(postId)) {
+      return res.status(400).json({ error: "Invalid post id" });
+    }
+
     const post = await Post.findById(postId);
     if (!post) {
       return res.status(404).json({ error: "Post not found" });
     }
-    const postUserId = post.user.$oid ? post.user.$oid : post.user.toString();
-    if (postUserId !== userId) {
-      return res.status(403).json({ error: "Unauthorized" });
+    // Only the person who made the post can edit it (token, not body).
+    if (!post.user || post.user.toString() !== me) {
+      return res
+        .status(403)
+        .json({ error: "Only the owner can edit this post" });
     }
-    post.caption = caption;
-    post.image = image;
-    // If replaceMedia flag is set, delete existing media from S3 and replace with new ones
-    if (
-      req.body.replaceMedia === "true" &&
-      post.media &&
-      post.media.length > 0
-    ) {
-      // Delete existing media from S3
-      const deletePromises = post.media.map(async (mediaItem) => {
-        try {
-          const key = extractS3KeyFromUrl(mediaItem.url);
-          if (key) {
-            const deleteParams = {
-              Bucket: process.env.AWS_BUCKET_NAME,
-              Key: key,
-            };
 
-            await s3Client.send(new DeleteObjectCommand(deleteParams));
-            console.log(`Successfully deleted file from S3: ${key}`);
-          }
-        } catch (error) {
-          console.error(`Error deleting file from S3: ${mediaItem.url}`, error);
+    const parseJson = (v, fallback) => {
+      if (v === undefined) return undefined;
+      if (v === null || v === "") return fallback;
+      if (typeof v !== "string") return v;
+      try {
+        return JSON.parse(v);
+      } catch {
+        return fallback;
+      }
+    };
+    const toIdList = (arr) =>
+      [
+        ...new Set(
+          (Array.isArray(arr) ? arr : [])
+            .map((x) => (x && typeof x === "object" ? x._id || x.id : x))
+            .map((x) => (x ? x.toString() : ""))
+            .filter((x) => mongoose.Types.ObjectId.isValid(x) && x !== me),
+        ),
+      ];
+
+    const $set = {};
+    const changed = [];
+
+    // 1) Caption (+ hashtags written in it)
+    if (req.body.caption !== undefined) {
+      const caption = String(req.body.caption ?? "");
+      if (caption.length > 2200) {
+        return res
+          .status(400)
+          .json({ error: "Caption is too long (max 2200 characters)" });
+      }
+      if (containsBadWords && containsBadWords(caption)) {
+        return res
+          .status(400)
+          .json({ error: "Caption contains words that are not allowed" });
+      }
+      const tags = [
+        ...new Set(
+          (caption.toLowerCase().match(/#([\p{L}\p{M}\p{N}_]+)/gu) || []).map(
+            (t) => t.slice(1),
+          ),
+        ),
+      ];
+      const oldTags = new Set(post.hashtags || []);
+      for (const tag of tags) {
+        if (!oldTags.has(tag)) {
+          await Hashtag.findOneAndUpdate(
+            { name: tag },
+            { $inc: { count: 1 } },
+            { upsert: true },
+          );
         }
-      });
-      await Promise.all(deletePromises);
+      }
+      $set.caption = caption;
+      $set.hashtags = tags;
+      changed.push("caption");
+    }
 
-      // Clear existing media array
-      post.media = [];
+    // 2) Location: object {id,name,city,state}; null / "" removes it
+    if (req.body.location !== undefined) {
+      const loc = parseJson(req.body.location, null);
+      $set.postLocation =
+        loc && (loc.name || loc.city)
+          ? {
+              id: loc.id ?? null,
+              name: loc.name ? String(loc.name).slice(0, 120) : null,
+              city: loc.city ? String(loc.city).slice(0, 80) : null,
+              state: loc.state ? String(loc.state).slice(0, 80) : null,
+            }
+          : { id: null, name: null, city: null, state: null };
+      changed.push("location");
     }
-    if (req.files) {
-      if (req.files.image) {
-        req.files.image.forEach((file) => {
-          post.media.push({
-            url: convertS3UrlToCDN(file.location),
-            type: "image",
-          });
-        });
-      }
-      if (req.files.video) {
-        req.files.video.forEach((file) => {
-          post.media.push({
-            url: convertS3UrlToCDN(file.location),
-            type: "video",
-          });
-        });
-      }
+
+    // 3) Tagged people (list of user ids). New people get a notification.
+    let newlyTagged = [];
+    if (req.body.taggedUsers !== undefined) {
+      const ids = toIdList(parseJson(req.body.taggedUsers, [])).slice(0, 20);
+      const before = new Set((post.taggedUsers || []).map((x) => x.toString()));
+      newlyTagged = ids.filter((id) => !before.has(id));
+      $set.taggedUsers = ids;
+      changed.push("taggedUsers");
     }
-    await post.save();
-    res.status(200).json({ message: "Post updated successfully", post });
+
+    // 4) Collaborators (max 5). People already invited keep their status
+    //    (pending / accepted); removed people are dropped; new ones are
+    //    invited as pending and get an invite notification.
+    let newlyInvited = [];
+    if (req.body.collaborators !== undefined) {
+      const ids = toIdList(parseJson(req.body.collaborators, []));
+      if (ids.length > 5) {
+        return res.status(400).json({ error: "Max 5 collaborators allowed" });
+      }
+      const existing = new Map(
+        (post.collaborators || [])
+          .filter((c) => c.user)
+          .map((c) => [c.user.toString(), c]),
+      );
+      $set.collaborators = ids.map((id) => {
+        const c = existing.get(id);
+        if (c && c.status !== "rejected") {
+          return {
+            user: c.user,
+            status: c.status,
+            invitedAt: c.invitedAt,
+            respondedAt: c.respondedAt,
+          };
+        }
+        newlyInvited.push(id);
+        return {
+          user: new mongoose.Types.ObjectId(id),
+          status: "pending",
+          invitedAt: new Date(),
+          respondedAt: null,
+        };
+      });
+      changed.push("collaborators");
+    }
+
+    // 5) Who can see it
+    if (req.body.visibility !== undefined) {
+      const { visibility, allowedUsers } = parseVisibility(req.body);
+      $set.visibility = visibility;
+      $set.allowedUsers = allowedUsers;
+      changed.push("visibility");
+    }
+
+    if (!changed.length) {
+      return res.status(400).json({ error: "Nothing to update" });
+    }
+    $set.editedAt = new Date();
+
+    // updateOne: only these fields are written, so older posts with odd
+    // data in other fields still save.
+    await Post.updateOne({ _id: post._id }, { $set });
+
+    // Notifications for new tags / invites (not for scheduled posts yet)
+    if (post.status !== "scheduled") {
+      newlyTagged.forEach((uid) =>
+        Notification.create({
+          senderId: me,
+          receiverId: uid,
+          type: "tag",
+          postId: post._id,
+          message: "tagged you in a post",
+        }).catch((e) => console.log("tag notif failed:", e.message)),
+      );
+      newlyInvited.forEach((uid) =>
+        Notification.create({
+          senderId: me,
+          receiverId: uid,
+          type: "collaborator_invite",
+          postId: post._id,
+          message: "invited you to collaborate on a post",
+        }).catch((e) => console.log("collab notif failed:", e.message)),
+      );
+    }
+
+    try {
+      await redisClient.del(`post:${post._id}`);
+      await invalidateCache("combinedFeed:*");
+    } catch (_) {}
+
+    const USER_FIELDS =
+      "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus";
+    const updated = await Post.findById(post._id)
+      .populate("user", USER_FIELDS)
+      .populate("taggedUsers", USER_FIELDS)
+      .populate("collaborators.user", USER_FIELDS)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      message: "Post updated successfully",
+      changed,
+      post: updated,
+    });
   } catch (error) {
-    console.error("Server error:", error);
+    console.error("Edit post error:", error);
     res.status(500).json({ error: "Server error" });
   }
 });
@@ -3201,21 +3601,24 @@ const addComment = async (req, res) => {
 
     await post.populate(
       "comments.user",
-      "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+      "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
     );
 
-    // Send notification
-    const notification = new Notification({
-      senderId: userId,
-      receiverId: post.user,
-      type: "comment",
-      message: "commented on your post.",
-      postId: postId,
-    });
-    await notification.save();
+    // Send notification (2.2.7 build 80: not when you comment on your own
+    // post; the QA run showed "commented on your post" sent to yourself)
+    if (String(post.user?._id || post.user) !== String(userId)) {
+      const notification = new Notification({
+        senderId: userId,
+        receiverId: post.user,
+        type: "comment",
+        message: "commented on your post.",
+        postId: postId,
+      });
+      await notification.save();
 
-    const io = getIo();
-    io.to(post.user.toString()).emit("newNotification", notification);
+      const io = getIo();
+      io.to(post.user.toString()).emit("newNotification", notification);
+    }
 
     res.status(200).json({
       message: "Comment added successfully",
@@ -3318,7 +3721,7 @@ const addReply = async (req, res) => {
 
     await post.populate(
       "comments.replies.user",
-      "firstName lastName fullName profilePicture accountType businessName sadhuName",
+      "firstName lastName fullName profilePicture accountType businessName sadhuName username jainAadharStatus",
     );
 
     res.status(201).json({
@@ -3498,7 +3901,7 @@ const getReplies = async (req, res) => {
     }
     await post.populate(
       "comments.replies.user",
-      "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+      "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
     );
     res.status(200).json({
       message: "Replies fetched successfully",
@@ -3609,16 +4012,16 @@ const getCombinedFeed = asyncHandler(async (req, res) => {
       sadhuPosts,
     ] = await Promise.all([
       Post.find({ isHidden: false })
-        .populate("user", "firstName lastName profilePicture")
+        .populate("user", "firstName lastName profilePicture username jainAadharStatus")
         .sort("-createdAt")
-        .select("caption media user likes comments createdAt")
+        .select("caption media user likes comments createdAt postLocation")
         .lean(),
 
       SanghPost.find({ isHidden: false })
         .populate("sanghId", "name level location")
         .populate(
           "postedByUserId",
-          "firstName lastName fullName profilePicture",
+          "firstName lastName fullName profilePicture username jainAadharStatus",
         )
         .sort("-createdAt")
         .select(
@@ -3639,7 +4042,7 @@ const getCombinedFeed = asyncHandler(async (req, res) => {
         .populate("vyaparId", "name businessType")
         .populate(
           "postedByUserId",
-          "firstName lastName fullName profilePicture",
+          "firstName lastName fullName profilePicture username jainAadharStatus",
         )
         .sort("-createdAt")
         .select(
@@ -3651,7 +4054,7 @@ const getCombinedFeed = asyncHandler(async (req, res) => {
         .populate("tirthId", "name location")
         .populate(
           "postedByUserId",
-          "firstName lastName fullName profilePicture",
+          "firstName lastName fullName profilePicture username jainAadharStatus",
         )
         .sort("-createdAt")
         .select("caption media tirthId postedByUserId likes comments createdAt")
@@ -3661,7 +4064,7 @@ const getCombinedFeed = asyncHandler(async (req, res) => {
         .populate("sadhuId", "sadhuName uploadImage")
         .populate(
           "postedByUserId",
-          "firstName lastName fullName profilePicture",
+          "firstName lastName fullName profilePicture username jainAadharStatus",
         )
         .sort("-createdAt")
         .select("caption media sadhuId postedByUserId likes comments createdAt")
@@ -3711,9 +4114,11 @@ const getCombinedFeedOptimized = asyncHandler(async (req, res) => {
   const limit = parseInt(req.query.limit) || 10;
   const cursor = req.query.cursor;
 
+  // ✅ NEW: cache per viewer — feeds now depend on post privacy
+  const viewerKey = String(req.user?._id || "guest");
   const cacheKey = cursor
-    ? `combinedFeed:cursor:${cursor}:limit:${limit}`
-    : `combinedFeed:firstPage:limit:${limit}`;
+    ? `combinedFeed:${viewerKey}:cursor:${cursor}:limit:${limit}`
+    : `combinedFeed:${viewerKey}:firstPage:limit:${limit}`;
 
   const result = await getOrSetCache(
     cacheKey,
@@ -3731,16 +4136,16 @@ const getCombinedFeedOptimized = asyncHandler(async (req, res) => {
         sadhuPosts,
       ] = await Promise.all([
         Post.find({ ...cursorQuery, isHidden: false })
-          .populate("user", "firstName lastName profilePicture")
+          .populate("user", "firstName lastName profilePicture username jainAadharStatus")
           .sort("-createdAt")
-          .select("caption media user likes comments createdAt")
+          .select("caption media user likes comments createdAt postLocation")
           .limit(limit)
           .lean(),
         SanghPost.find({ ...cursorQuery, isHidden: false })
           .populate("sanghId", "name level location")
           .populate(
             "postedByUserId",
-            "firstName lastName fullName profilePicture",
+            "firstName lastName fullName profilePicture username jainAadharStatus",
           )
           .sort("-createdAt")
           .select(
@@ -3761,7 +4166,7 @@ const getCombinedFeedOptimized = asyncHandler(async (req, res) => {
           .populate("vyaparId", "name businessType")
           .populate(
             "postedByUserId",
-            "firstName lastName fullName profilePicture",
+            "firstName lastName fullName profilePicture username jainAadharStatus",
           )
           .sort("-createdAt")
           .select(
@@ -3773,7 +4178,7 @@ const getCombinedFeedOptimized = asyncHandler(async (req, res) => {
           .populate("tirthId", "name location")
           .populate(
             "postedByUserId",
-            "firstName lastName fullName profilePicture",
+            "firstName lastName fullName profilePicture username jainAadharStatus",
           )
           .sort("-createdAt")
           .select(
@@ -3785,7 +4190,7 @@ const getCombinedFeedOptimized = asyncHandler(async (req, res) => {
           .populate("sadhuId", "sadhuName uploadImage")
           .populate(
             "postedByUserId",
-            "firstName lastName fullName profilePicture",
+            "firstName lastName fullName profilePicture username jainAadharStatus",
           )
           .sort("-createdAt")
           .select(
@@ -3847,11 +4252,11 @@ const getCollabPostsByUser = asyncHandler(async (req, res) => {
       .sort({ createdAt: -1 })
       .populate(
         "user",
-        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate(
         "collaborators.user",
-        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .lean();
 
@@ -3903,6 +4308,7 @@ const getMyScheduledPosts = asyncHandler(async (req, res) => {
 
 module.exports = {
   createPost,
+  setPostInterest,
   searchHashtags,
   getAllPosts,
   toggleLike,
@@ -3920,6 +4326,7 @@ module.exports = {
   getCombinedFeed,
   getCombinedFeedOptimized,
   getLikedUsers,
+  getPostViewers,
   likeReply,
   likeComment,
   sharePost,

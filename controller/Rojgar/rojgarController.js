@@ -216,7 +216,8 @@ exports.getAllJobs = async (req, res) => {
     // Saari jobs dikhao (expireDate filter hataya, purani jobs chhup rahi thi)
     const jobs = await Rojgar.find()
       .populate("user", "fullName profilePicture")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean(); // ⚡ plain objects — same JSON, kam memory/CPU
 
     res.status(200).json(jobs);
   } catch (error) {

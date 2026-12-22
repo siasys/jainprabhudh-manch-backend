@@ -63,7 +63,14 @@ const computeQuality = (list) => {
 
 const buildCatalog = async () => {
   const rows = await Post.aggregate([
-    { $match: { status: { $ne: "scheduled" }, isHidden: { $ne: true } } },
+    {
+      $match: {
+        status: { $ne: "scheduled" },
+        isHidden: { $ne: true },
+        // ✅ NEW: only public posts go into the shared recommendation pool
+        visibility: { $in: [null, "public"] },
+      },
+    },
     {
       $project: {
         user: 1,

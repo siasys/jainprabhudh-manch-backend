@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const {
   GroupChat,
   decrypt,
@@ -260,15 +261,15 @@ exports.getGroupDetails = async (req, res) => {
       .select("-groupMessages")
       .populate(
         "creator",
-        "fullName profilePicture accountType businessName sadhuName tirthName",
+        "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate(
         "admins",
-        "fullName profilePicture accountType businessName sadhuName tirthName",
+        "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .populate(
         "groupMembers.user",
-        "fullName profilePicture accountType businessName sadhuName tirthName",
+        "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       );
 
     if (!group) {
@@ -303,7 +304,7 @@ exports.createOrFindGotraGroup = async (req, res) => {
 
     // Gotra ke basis par saare Jain Aadhar users fetch karein
     const gotraUsers = await JainAadhar.find({
-      gotra: { $regex: new RegExp(`^${gotra}$`, "i") },
+      gotra: { $regex: new RegExp(`^${escapeRegex(gotra)}$`, "i") },
     }).select("userId");
 
     if (gotraUsers.length === 0) {
@@ -317,7 +318,7 @@ exports.createOrFindGotraGroup = async (req, res) => {
 
     // Check if group already exists (case-insensitive)
     let existingGroup = await GroupChat.findOne({
-      groupName: new RegExp(`^${gotra}\\s*गोत्र\\s*ग्रुप$`, "i"),
+      groupName: new RegExp(`^${escapeRegex(gotra)}\\s*गोत्र\\s*ग्रुप$`, "i"),
     });
 
     let groupImage = req.file ? req.file.location : null;
@@ -410,7 +411,7 @@ exports.createOrFindHierarchicalSanghGroup = async (req, res) => {
 
     // ✅ Check if group already exists
     let existingGroup = await GroupChat.findOne({
-      groupName: new RegExp(`^${groupName}$`, "i"),
+      groupName: new RegExp(`^${escapeRegex(groupName)}$`, "i"),
     });
 
     if (existingGroup) {
@@ -582,9 +583,9 @@ exports.getUserGotraGroups = async (req, res) => {
       .select("-groupMessages") // ⚡ DATA: list me poori chat history nahi
       .populate(
         "groupMembers.user",
-        "firstName lastName fullName profilePicture",
+        "firstName lastName fullName profilePicture username jainAadharStatus",
       )
-      .populate("creator", "firstName lastName fullName profilePicture");
+      .populate("creator", "firstName lastName fullName profilePicture username jainAadharStatus");
     res.status(200).json({ success: true, gotraGroups });
   } catch (error) {
     console.error("Error fetching user Gotra Groups:", error);
@@ -598,9 +599,9 @@ exports.getAllGroupChats = async (req, res) => {
     const groups = await GroupChat.find()
       .populate(
         "groupMembers.user",
-        "firstName lastName fullName profilePicture",
+        "firstName lastName fullName profilePicture username jainAadharStatus",
       )
-      .populate("creator", "firstName lastName fullName profilePicture");
+      .populate("creator", "firstName lastName fullName profilePicture username jainAadharStatus");
     res.status(200).json(groups);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -618,7 +619,7 @@ exports.sendGroupMessage = async (req, res) => {
         : null;
     const group = await GroupChat.findById(groupId).populate(
       "groupMembers.user",
-      "firstName lastName fullName profilePicture",
+      "firstName lastName fullName profilePicture username jainAadharStatus",
     );
     if (!group) {
       return res.status(404).json({ message: "Group not found" });
@@ -741,6 +742,8 @@ exports.sendGroupMessage = async (req, res) => {
           _id: senderInfo.user._id,
           fullName: `${senderInfo.user.firstName} ${senderInfo.user.lastName}`,
           profilePicture: senderInfo.user.profilePicture,
+          username: senderInfo.user.username,
+          jainAadharStatus: senderInfo.user.jainAadharStatus,
         },
       },
     };
@@ -798,6 +801,8 @@ exports.sendGroupMessage = async (req, res) => {
           _id: senderInfo.user._id,
           fullName: `${senderInfo.user.firstName} ${senderInfo.user.lastName}`,
           profilePicture: senderInfo.user.profilePicture,
+          username: senderInfo.user.username,
+          jainAadharStatus: senderInfo.user.jainAadharStatus,
         },
       },
       "Message sent successfully",
@@ -896,11 +901,11 @@ exports.getGroupMessages = async (req, res) => {
       .populate("sanghId")
       .populate({
         path: "groupMessages.sender",
-        select: "firstName lastName fullName profilePicture",
+        select: "firstName lastName fullName profilePicture username jainAadharStatus",
       })
       .populate({
         path: "groupMessages.readBy.user",
-        select: "firstName lastName fullName profilePicture",
+        select: "firstName lastName fullName profilePicture username jainAadharStatus",
       })
       .slice("groupMessages", [skip, parseInt(limit)]);
 

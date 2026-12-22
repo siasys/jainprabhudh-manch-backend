@@ -10,7 +10,7 @@
  * 50 desh — Jain samaj ki maujoodgi ke hisaab se.
  */
 
-export const COUNTRY_CONFIG = {
+const COUNTRY_CONFIG = {
   India: {
     iso: "IN",
     dialCode: "+91",
@@ -1104,7 +1104,7 @@ export const COUNTRY_CONFIG = {
 // ---------------------------------------------------------------------------
 // Fallback — list me na ho to bhi form na toote
 // ---------------------------------------------------------------------------
-export const DEFAULT_COUNTRY_CONFIG = {
+const DEFAULT_COUNTRY_CONFIG = {
   iso: "IN",
   dialCode: "+",
   phoneLength: [7, 8, 9, 10, 11, 12],
@@ -1125,11 +1125,11 @@ export const DEFAULT_COUNTRY_CONFIG = {
   },
 };
 
-export const getCountryConfig = (countryName) =>
+const getCountryConfig = (countryName) =>
   COUNTRY_CONFIG[countryName] || DEFAULT_COUNTRY_CONFIG;
 
 // Dropdown ke liye — India sabse upar, baaki A-Z
-export const COUNTRY_OPTIONS = [
+const COUNTRY_OPTIONS = [
   { label: "India", value: "India" },
   ...Object.keys(COUNTRY_CONFIG)
     .filter((c) => c !== "India")
@@ -1142,7 +1142,7 @@ export const COUNTRY_OPTIONS = [
 // ---------------------------------------------------------------------------
 
 /** Phone: sirf digits, desh ke hisaab se lambai */
-export const validatePhone = (countryName, rawNumber) => {
+const validatePhone = (countryName, rawNumber) => {
   const cfg = getCountryConfig(countryName);
   const digits = String(rawNumber || "").replace(/\D/g, "");
   if (!digits) return { valid: false, message: "Mobile number is required" };
@@ -1157,7 +1157,7 @@ export const validatePhone = (countryName, rawNumber) => {
 };
 
 /** Postal: null ho to skip, optional ho to khaali chalega */
-export const validatePostal = (countryName, value) => {
+const validatePostal = (countryName, value) => {
   const cfg = getCountryConfig(countryName);
   if (!cfg.postal) return { valid: true }; // Uganda, UAE, Qatar waghera
   const v = String(value || "").trim();
@@ -1173,7 +1173,17 @@ export const validatePostal = (countryName, value) => {
 };
 
 /** Income label — "Annual Income (₹)" / "(£)" waghera */
-export const incomeLabel = (countryName, base = "Annual Income") => {
+const incomeLabel = (countryName, base = "Annual Income") => {
   const cfg = getCountryConfig(countryName);
   return cfg.currencySymbol ? `${base} (${cfg.currencySymbol})` : base;
+};
+
+module.exports = {
+  COUNTRY_CONFIG,
+  DEFAULT_COUNTRY_CONFIG,
+  getCountryConfig,
+  COUNTRY_OPTIONS,
+  validatePhone,
+  validatePostal,
+  incomeLabel,
 };
