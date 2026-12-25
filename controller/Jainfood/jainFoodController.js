@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const JainFood = require('../../model/JainFoodmodal/JainFoodModel');
 const { convertS3UrlToCDN } = require('../../utils/s3Utils');
 
@@ -37,20 +38,20 @@ exports.getAllPosts = async (req, res) => {
 
     const query = {};
     if (foodName) {
-      query.foodName = { $regex: foodName, $options: 'i' };
+      query.foodName = { $regex: escapeRegex(foodName), $options: 'i' };
     }
 
     if (state) {
-      query['location.state'] = { $regex: state, $options: 'i' };
+      query['location.state'] = { $regex: escapeRegex(state), $options: 'i' };
     }
     if (district) {
-      query['location.district'] = { $regex: district, $options: 'i' };
+      query['location.district'] = { $regex: escapeRegex(district), $options: 'i' };
     }
     if (city) {
-      query['location.city'] = { $regex: city, $options: 'i' };
+      query['location.city'] = { $regex: escapeRegex(city), $options: 'i' };
     }
     if (address) {
-      query['location.address'] = { $regex: address, $options: 'i' };
+      query['location.address'] = { $regex: escapeRegex(address), $options: 'i' };
     }
 
     // Pagination calculations

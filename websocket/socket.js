@@ -11,6 +11,52 @@ const userConnections = new Map(); // userId -> Set(socket.id)
 const userStatus = new Map();
 const messageQueue = new Map();
 
+// 2.2.6 (data): presence goes only to phones that asked for that person
+// ("watchPresence"). Phones on an older app (no auth.presence = "rooms") sit
+// in LEGACY_ROOM and still get every change, so nothing breaks for them.
+const LEGACY_ROOM = "presence:legacy";
+const presenceRoom = (userId) => `presence:${userId}`;
+const MAX_WATCH = 300;
+const OBJECT_ID = /^[a-f0-9]{24}$/i;
+const cleanIds = (raw) =>
+  [
+    ...new Set(
+      (Array.isArray(raw) ? raw : [])
+        .map((v) => (v == null ? "" : String(v).trim()))
+        .filter((v) => OBJECT_ID.test(v)),
+    ),
+  ].slice(0, MAX_WATCH);
+
+// 2.2.6: ids of messages the REST routes already pushed to the receiver
+// (create / send-image / share-post). The app still emits "sendMessage"
+// after the HTTP reply (for the delivered tick); for these we no longer send
+// the whole message a second time. Kept 2 minutes, at most 5000 ids.
+const EMITTED_TTL_MS = 2 * 60 * 1000;
+const EMITTED_MAX = 5000;
+const emittedIds = new Map(); // id -> time
+const markEmitted = (id) => {
+  if (!id) return;
+  const now = Date.now();
+  emittedIds.set(String(id), now);
+  if (emittedIds.size > EMITTED_MAX) {
+    for (const [k, t] of emittedIds) {
+      if (now - t > EMITTED_TTL_MS || emittedIds.size > EMITTED_MAX) emittedIds.delete(k);
+      else break;
+    }
+  }
+};
+const wasEmitted = (id) => {
+  const t = emittedIds.get(String(id));
+  return !!t && Date.now() - t < EMITTED_TTL_MS;
+};
+
+// 2.2.6: the offline queue had no limit (memory grew for users who never
+// came back). Messages are in the database anyway and the app loads them
+// when a chat opens, so keep only the last few per user, for a day.
+const QUEUE_MAX_PER_USER = 50;
+const QUEUE_MAX_USERS = 2000;
+const QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
+
 const initializeWebSocket = (server) => {
   io = socketIo(server, {
     cors: {
@@ -38,28 +84,18 @@ const initializeWebSocket = (server) => {
       //console.log("🔓 Token decoded:", decoded);
 
       // ✅ userId resolve karne ka safe way
-      socket.userId =
-        decoded.originalUserId || decoded._id || socket.handshake.auth?.userId;
+      // H4 (security.md): the id comes only from the signed token. Every
+      // token the server makes has _id (user) or originalUserId (Sangh), so
+      // the client-sent auth.userId is no longer trusted.
+      socket.userId = decoded.originalUserId || decoded._id;
 
       if (!socket.userId) {
         console.error("❌ Authentication failed: userId missing after decode");
         return next(new Error("Authentication error: userId missing"));
       }
 
-      // DB update
-      try {
-        await User.findByIdAndUpdate(
-          socket.userId,
-          { status: "online", lastSeen: null },
-          { new: true },
-        );
-      } catch (dbErr) {
-        console.warn("⚠️ DB update failed but socket allowed:", dbErr.message);
-        // ✅ DB fail hone pe bhi socket connect hone do
-      }
-
-      // console.log("✅ DB update result:", result);
-
+      // 2.2.6: the "online" DB write happens once in updateUserStatus on
+      // "connection" (it was written twice per connect before).
       return next();
     } catch (err) {
       console.error("❌ JWT verification failed:", err.message);
@@ -77,7 +113,44 @@ const initializeWebSocket = (server) => {
     }
     userConnections.get(socket.userId).add(socket.id);
     socket.join(socket.userId.toString());
+    if (socket.handshake.auth?.presence !== "rooms") socket.join(LEGACY_ROOM);
     updateUserStatus(socket.userId, "online");
+
+    // 2.2.6: the app says whose status it shows; answer with their status
+    // now, then send only their changes (see updateUserStatus).
+    socket.on("watchPresence", async (payload) => {
+      try {
+        const ids = cleanIds(payload && payload.userIds);
+        if (!ids.length) return;
+        ids.forEach((id) => socket.join(presenceRoom(id)));
+        const unknown = ids.filter((id) => !userStatus.has(id));
+        const fromDb = new Map();
+        if (unknown.length) {
+          const docs = await User.find({ _id: { $in: unknown } })
+            .select("lastSeen")
+            .lean();
+          docs.forEach((d) => fromDb.set(String(d._id), d.lastSeen || null));
+        }
+        socket.emit("presenceSnapshot", {
+          users: ids.map((id) => {
+            const online = (userConnections.get(id)?.size || 0) > 0;
+            if (userStatus.has(id)) {
+              const st = userStatus.get(id);
+              return { userId: id, status: online ? "online" : st.status, lastSeen: st.lastSeen };
+            }
+            return { userId: id, status: online ? "online" : "offline", lastSeen: fromDb.get(id) || null };
+          }),
+        });
+      } catch (err) {
+        console.error("watchPresence failed:", err.message);
+      }
+    });
+
+    socket.on("unwatchPresence", (payload) => {
+      cleanIds(payload && payload.userIds).forEach((id) =>
+        socket.leave(presenceRoom(id)),
+      );
+    });
 
     // ✅ Add updateStatus here (just before sendMessage)
     socket.on("updateStatus", ({ status }) => {
@@ -88,8 +161,21 @@ const initializeWebSocket = (server) => {
       }
     });
 
-    socket.on("joinGroup", (groupId) => {
-      socket.join(`group:${groupId}`);
+    // H4 (security.md): join a group room only if this user is a member,
+    // so nobody can listen to the typing and read events of other groups.
+    socket.on("joinGroup", async (groupId) => {
+      try {
+        const id = groupId == null ? "" : String(groupId).trim();
+        if (!OBJECT_ID.test(id)) return;
+        const { GroupChat } = require("../model/SocialMediaModels/groupChatModel");
+        const isMember = await GroupChat.exists({
+          _id: id,
+          "groupMembers.user": socket.userId,
+        });
+        if (isMember) socket.join(`group:${id}`);
+      } catch (err) {
+        console.error("joinGroup check failed:", err.message);
+      }
       // console.log(`User ${socket.userId} joined group ${groupId}`);
     });
 
@@ -177,11 +263,13 @@ const initializeWebSocket = (server) => {
         message: data,
         sender: { _id: senderId },
       };
+      // 2.2.6: REST already delivered this message; only confirm delivery
+      const alreadySent = wasEmitted(data._id);
 
       // ✅ Don't emit 'newMessage' back to sender
-      if (userSockets.has(receiverId)) {
+      if (userSockets.has(String(receiverId))) {
         // Send only to receiver
-        if (receiverId !== senderId) {
+        if (String(receiverId) !== String(senderId) && !alreadySent) {
           io.to(receiverId.toString()).emit("newMessage", formattedMessage);
         }
 
@@ -199,8 +287,8 @@ const initializeWebSocket = (server) => {
         } catch (err) {
           console.error("DB update failed for isDelivered:", err.message);
         }
-      } else {
-        addToMessageQueue(receiverId, formattedMessage);
+      } else if (!alreadySent) {
+        addToMessageQueue(String(receiverId), formattedMessage);
       }
     });
     socket.on("markMessagesRead", async ({ senderId }) => {
@@ -227,12 +315,13 @@ const initializeWebSocket = (server) => {
       console.error("Socket error:", error);
     });
 
-    if (messageQueue.has(socket.userId)) {
-      const messages = messageQueue.get(socket.userId);
-      messages.forEach((msg) => {
-        socket.emit("newMessage", msg);
+    if (messageQueue.has(String(socket.userId))) {
+      const now = Date.now();
+      const messages = messageQueue.get(String(socket.userId));
+      messages.forEach((entry) => {
+        if (now - entry.at < QUEUE_TTL_MS) socket.emit("newMessage", entry.msg);
       });
-      messageQueue.delete(socket.userId);
+      messageQueue.delete(String(socket.userId));
     }
 
     socket.on("disconnect", () => {
@@ -272,10 +361,17 @@ const getIo = () => {
 };
 
 const addToMessageQueue = (userId, message) => {
-  if (!messageQueue.has(userId)) {
-    messageQueue.set(userId, []);
+  const key = String(userId);
+  if (!messageQueue.has(key)) {
+    if (messageQueue.size >= QUEUE_MAX_USERS) {
+      // drop the oldest user's queue (Map keeps insertion order)
+      messageQueue.delete(messageQueue.keys().next().value);
+    }
+    messageQueue.set(key, []);
   }
-  messageQueue.get(userId).push(message);
+  const list = messageQueue.get(key);
+  list.push({ at: Date.now(), msg: message });
+  if (list.length > QUEUE_MAX_PER_USER) list.splice(0, list.length - QUEUE_MAX_PER_USER);
 };
 
 const updateUserStatus = async (userId, status) => {
@@ -287,7 +383,9 @@ const updateUserStatus = async (userId, status) => {
   userStatus.set(userId, statusObj);
 
   if (io) {
-    io.emit("userStatusUpdate", {
+    // 2.2.6: only to phones watching this user + older apps (legacy room).
+    // Before: io.emit to every connected phone for every change.
+    io.to(LEGACY_ROOM).to(presenceRoom(userId)).emit("userStatusUpdate", {
       userId,
       ...statusObj,
     });
@@ -325,4 +423,7 @@ module.exports = {
   getUserSocket: (userId) => userSockets.get(userId),
   addToMessageQueue,
   updateUserStatus,
+  markEmitted,
+  // for unit tests
+  __test: { cleanIds, wasEmitted, messageQueue, emittedIds },
 };

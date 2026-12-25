@@ -173,9 +173,17 @@ const toCard = (t) => ({
   country: t.address?.country || "",
   photo: t.photos?.[0] || "",
   photos: t.photos || [],
+  // TirthList shows a "Stay" tag when rooms are on (item.accOn); before this
+  // the list never sent it, so the tag never showed.
+  accOn: !!t.accOn,
+  bhojOn: !!t.bhojOn,
   applicationStatus: t.applicationStatus,
   createdAt: t.createdAt,
 });
+
+// User text goes into a regex: escape it, so "(" or "*" can't crash the
+// query (500) or match everything.
+const escapeRx = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /* ==================================================================
    PUBLIC
@@ -209,10 +217,10 @@ const getAllTirth = async (req, res) => {
     const filter = { status: { $ne: "inactive" } };
     if (sect) filter["basic.sect"] = sect;
     if (state) filter["address.state"] = state;
-    if (city) filter["address.city"] = new RegExp(`^${city}$`, "i");
+    if (city) filter["address.city"] = new RegExp(`^${escapeRx(city)}$`, "i");
 
     if (search && search.trim()) {
-      const rx = new RegExp(search.trim(), "i");
+      const rx = new RegExp(escapeRx(search.trim()), "i");
       filter.$or = [
         { "basic.name": rx },
         { "basic.trust": rx },
@@ -260,7 +268,7 @@ const getCityTirths = async (req, res) => {
     const cityName = sangh?.location?.city || citySanghId;
 
     const tirths = await Tirth.find({
-      "address.city": new RegExp(`^${cityName}$`, "i"),
+      "address.city": new RegExp(`^${escapeRx(cityName)}$`, "i"),
       status: "active",
       applicationStatus: "approved",
     })
@@ -767,7 +775,7 @@ const getPendingApplications = async (req, res) => {
       status: { $ne: "inactive" },
     };
     if (sangh?.location?.city) {
-      filter["address.city"] = new RegExp(`^${sangh.location.city}$`, "i");
+      filter["address.city"] = new RegExp(`^${escapeRx(sangh.location.city)}$`, "i");
     }
 
     const applications = await Tirth.find(filter)

@@ -1,5 +1,13 @@
 // Shrinks post videos after upload, so Home and Minis stream smaller files.
 //
+// ✅ CHANGED (2.2.0, items 30 + 45): the main copy is now up to 1080p (was
+// 720p) so videos look sharp; it is never upscaled, and a video that is
+// already 1080p or smaller keeps its size (only re-encoded if that saves at
+// least 15%). A second, 720p copy is also made for mobile data and saved as
+// `media[i].url720` (set VIDEO_720_COPY=off to stop making it). The text
+// below describes the original 720p design; numbers are now set by
+// MAIN_PROFILE / MOBILE_PROFILE.
+//
 // Uploading works exactly as before: the original goes to S3 and the post is
 // created with it, so posting is not slowed down. In the background this then
 // makes a 720p copy (H.264, about 1.5 Mbps instead of the ~3 Mbps 1080p that
@@ -20,14 +28,31 @@ const os = require("os");
 const fs = require("fs").promises;
 const { spawn } = require("child_process");
 
-const SHORT_SIDE = 720; // 1080x1920 -> 720x1280
-const CRF = 26;
-const MAX_RATE_K = 1800;
+// Main copy: up to 1080p (2160x3840 -> 1080x1920). Never upscaled.
+const MAIN_PROFILE = {
+  shortSide: 1080,
+  crf: 24,
+  maxRateK: 4000,
+  // Already light enough: 1080p or smaller, H.264, at most 4.5 Mbps.
+  lightKbps: 4500,
+  suffix: "_1080p.mp4",
+};
+// Mobile-data copy: 720p (1080x1920 -> 720x1280). Only made for videos
+// bigger than 720p.
+const MOBILE_PROFILE = {
+  shortSide: 720,
+  crf: 26,
+  maxRateK: 1800,
+  lightKbps: 0, // never "light": the copy is always made when bigger than 720p
+  suffix: "_720p.mp4",
+};
+const SHORT_SIDE = MAIN_PROFILE.shortSide;
+const CRF = MAIN_PROFILE.crf;
+const MAX_RATE_K = MAIN_PROFILE.maxRateK;
 const AUDIO_K = 128;
 const MAX_FPS = 30;
 const MIN_SAVING = 0.15;
-// Already light enough: 720p or smaller, H.264, at most 2 Mbps.
-const LIGHT_KBPS = 2000;
+const LIGHT_KBPS = MAIN_PROFILE.lightKbps;
 // Not worth converting.
 const MIN_BYTES = 1.5 * 1024 * 1024;
 // Waiting for a post plus waiting to be converted.
@@ -36,7 +61,7 @@ const FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
 // The post is saved right after the upload; look for it a few times.
 const FIND_POST_DELAYS_MS = [2000, 8000, 20000, 30000];
 const TMP_PREFIX = "vshrink_";
-const COPY_SUFFIX = "_720p.mp4";
+const COPY_SUFFIX = MAIN_PROFILE.suffix;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const mb = (bytes) => (bytes / 1024 / 1024).toFixed(1);
@@ -90,22 +115,23 @@ const parseProbe = (text) => {
 };
 
 // Decides whether to convert and how. Returns {skip: reason} or {args(inPath, outPath)}.
-const planShrink = (info) => {
+const planShrink = (info, profile = MAIN_PROFILE) => {
   if (!info) return { skip: "not a readable video" };
   if (info.hdr) return { skip: "HDR video" };
+  const target = profile.shortSide;
   const shortSide = Math.min(info.width, info.height);
   const light =
-    shortSide <= SHORT_SIDE &&
+    shortSide <= target &&
     info.codec === "h264" &&
     info.kbps > 0 &&
-    info.kbps <= LIGHT_KBPS;
+    info.kbps <= profile.lightKbps;
   if (light) return { skip: "already small" };
 
   const filters = [
-    shortSide > SHORT_SIDE
+    shortSide > target
       ? info.width <= info.height
-        ? `scale=${SHORT_SIDE}:-2`
-        : `scale=-2:${SHORT_SIDE}`
+        ? `scale=${target}:-2`
+        : `scale=-2:${target}`
       : "scale=trunc(iw/2)*2:trunc(ih/2)*2",
   ];
   if (info.fps > MAX_FPS + 1) filters.push(`fps=${MAX_FPS}`);
@@ -128,11 +154,11 @@ const planShrink = (info) => {
       "-preset",
       "veryfast",
       "-crf",
-      String(CRF),
+      String(profile.crf),
       "-maxrate",
-      `${MAX_RATE_K}k`,
+      `${profile.maxRateK}k`,
       "-bufsize",
-      `${MAX_RATE_K * 2}k`,
+      `${profile.maxRateK * 2}k`,
       "-profile:v",
       "main",
       "-pix_fmt",
@@ -151,6 +177,16 @@ const planShrink = (info) => {
   };
 };
 
+// The 720p mobile copy: only for videos bigger than 720p (never upscaled).
+const planMobileCopy = (info) => {
+  if (!info) return { skip: "not a readable video" };
+  const shortSide = Math.min(info.width, info.height);
+  if (shortSide <= MOBILE_PROFILE.shortSide) {
+    return { skip: "already 720p or smaller" };
+  }
+  return planShrink(info, MOBILE_PROFILE);
+};
+
 // deps:
 //   ffmpegPath
 //   postExists(url) -> boolean       is a post using this video?
@@ -161,6 +197,8 @@ const createVideoShrinker = ({
   postExists,
   pointPostsAt,
   uploadFile,
+  // optional: setMobileCopy(postUrl, url720) -> number of posts changed
+  setMobileCopy = null,
   tmpDir = os.tmpdir(),
   findPostDelays = FIND_POST_DELAYS_MS,
   log = console,
@@ -170,10 +208,53 @@ const createVideoShrinker = ({
   let jobs = 0;
 
   // Converts one video and points its posts at the copy.
-  const convert = async ({ inPath, originalUrl, key }) => {
+  const convert = async (job) => {
     const info = parseProbe(
-      (await run(ffmpegPath, ["-hide_banner", "-i", inPath], 60000)).stderr,
+      (await run(ffmpegPath, ["-hide_banner", "-i", job.inPath], 60000)).stderr,
     );
+    const main = await convertMain(job, info);
+    // The post now points at the main copy (if one was made).
+    const postUrl = main.copyUrl && main.updated ? main.copyUrl : job.originalUrl;
+    let mobile = { skipped: "off" };
+    if (
+      setMobileCopy &&
+      String(process.env.VIDEO_720_COPY || "").toLowerCase() !== "off"
+    ) {
+      try {
+        mobile = await convertMobile(job, info, postUrl);
+      } catch (err) {
+        log.warn(`⚠️ 720p copy failed for ${job.key}: ${err.message}`);
+        mobile = { failed: err.message };
+      }
+    }
+    return { ...main, mobile };
+  };
+
+  // 720p copy for mobile data, saved as media[i].url720.
+  const convertMobile = async ({ inPath, key }, info, postUrl) => {
+    const plan = planMobileCopy(info);
+    if (plan.skip) return { skipped: plan.skip };
+    const outPath = `${inPath}${MOBILE_PROFILE.suffix}`;
+    try {
+      const { code, stderr } = await run(
+        ffmpegPath,
+        plan.args(inPath, outPath),
+        FFMPEG_TIMEOUT_MS,
+      );
+      if (code !== 0) {
+        throw new Error(`ffmpeg exited ${code}: ${stderr.slice(-300)}`);
+      }
+      const copyKey = key.replace(/\.[^./]+$/, "") + MOBILE_PROFILE.suffix;
+      const url720 = await uploadFile(outPath, copyKey);
+      const updated = await setMobileCopy(postUrl, url720);
+      log.log(`🎬 720p copy ready, ${updated} post(s) have url720 ${copyKey}`);
+      return { copyKey, url720, updated };
+    } finally {
+      await fs.unlink(outPath).catch(() => {});
+    }
+  };
+
+  const convertMain = async ({ inPath, originalUrl, key }, info) => {
     const plan = planShrink(info);
     if (plan.skip) {
       log.log(`🎬 Video shrink skipped (${plan.skip}): ${key}`);
@@ -297,6 +378,15 @@ const makePostStore = (Post) => ({
     );
     return result.modifiedCount;
   },
+  // ✅ NEW (2.2.0): store the 720p copy next to the main video
+  setMobileCopy: async (postUrl, url720) => {
+    const result = await Post.updateMany(
+      { "media.url": postUrl },
+      { $set: { "media.$[m].url720": url720 } },
+      { arrayFilters: [{ "m.url": postUrl }], timestamps: false },
+    );
+    return result.modifiedCount;
+  },
 });
 
 // Temp files left by a restart in the middle of a job.
@@ -364,5 +454,8 @@ module.exports = {
   createVideoShrinker,
   makePostStore,
   planShrink,
+  planMobileCopy,
   parseProbe,
+  MAIN_PROFILE,
+  MOBILE_PROFILE,
 };

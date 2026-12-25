@@ -212,7 +212,7 @@ exports.getScholarshipById = async (req, res) => {
 // ------------------------ GET ALL ------------------------
 exports.getAllScholarships = async (req, res) => {
   try {
-    const scholarships = await Scholarship.find().sort({ createdAt: -1 });
+    const scholarships = await Scholarship.find().sort({ createdAt: -1 }).lean(); // ⚡
 
     res.json(scholarships);
   } catch (error) {

@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const mongoose = require("mongoose");
 const Product = require("../../model/VyaparModels/Productmodel");
 const JainVyapar = require("../../model/VyaparModels/vyaparModel");
@@ -317,8 +318,8 @@ exports.getMarketplaceProducts = async (req, res) => {
     const q = (req.query.q || "").trim();
     if (q) {
       query.$or = [
-        { name: { $regex: q, $options: "i" } },
-        { category: { $regex: q, $options: "i" } },
+        { name: { $regex: escapeRegex(q), $options: "i" } },
+        { category: { $regex: escapeRegex(q), $options: "i" } },
       ];
     }
 

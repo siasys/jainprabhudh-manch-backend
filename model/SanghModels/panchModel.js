@@ -89,6 +89,8 @@ const panchSchema = new mongoose.Schema({
 
 // Add indexes
 // panchSchema.index({ sanghId: 1, status: 1 });
+// ✅ NEW (2.2.0, item 18): every Panch lookup filters by sanghId (+ status)
+panchSchema.index({ sanghId: 1, status: 1 });
 // panchSchema.index({ 'members.personalDetails.jainAadharNumber': 1 });
 
 module.exports = mongoose.model('Panch', panchSchema); 

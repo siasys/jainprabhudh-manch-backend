@@ -54,9 +54,9 @@ const moreLimiter = rateLimit({
 router.get("/post/:postId", publicPostLimiter, optionalAuth, getPublicPost);
 // ✅ NEW: shared post ke neeche "More from Jaintva" (scroll par agli posts)
 router.get("/post/:postId/more", moreLimiter, optionalAuth, getMorePosts);
-router.get("/meta/:postId", metaLimiter, getShareMeta);
+router.get("/meta/:postId", metaLimiter, optionalAuth, getShareMeta); // optionalAuth → private posts stay private
 // ✅ NEW: jaintva.com/post/:id → (Render rewrite) → yahan. Browser + WhatsApp dono yahi page lete hain,
 // isliye per-IP limit nahi (sab request Render ke proxy se aati hain); meta 5 min cache me hai
-router.get("/page/:postId", getSharePage);
+router.get("/page/:postId", optionalAuth, getSharePage); // optionalAuth → private posts stay private
 
 module.exports = router;

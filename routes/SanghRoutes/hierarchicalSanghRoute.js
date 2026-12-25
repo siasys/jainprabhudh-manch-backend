@@ -48,6 +48,13 @@ router.get("/generate-appointment-letter/:userId", generateAppointmentLetter);
 
 // Protect all routes
 router.use(authMiddleware);
+// ⚡ PERF: sangh list 60s cache hoti hai — koi bhi write (create/update/
+// member/follow) aaye to turant saaf, taaki nayi entry turant dikhe.
+const memoCache = require('../../utils/memoCache');
+router.use((req, res, next) => {
+  if (req.method !== 'GET') memoCache.clearPrefix('sanghs:');
+  next();
+});
 router.post('/switch-sangh-token', authMiddleware, switchToSanghToken);
 
 
@@ -62,8 +69,13 @@ router.post('/create', upload.sangathanDocs, checkSanghCreationPermission,
     createHierarchicalSangh
 );
 router.post('/create/admin', upload.sangathanDocs, createAdminSangh);
-router.post('/:sanghId/follow', followSangh);
-router.post('/:sanghId/unfollow', unfollowSangh);
+// 2.2.7: follow / unfollow use atomic updates (see sanghFollowController.js);
+// the old handlers in hierarchicalSanghController stay exported but unused.
+const sanghFollow = require('../../controller/SanghControllers/sanghFollowController');
+router.post('/:sanghId/follow', sanghFollow.followSangh);
+router.post('/:sanghId/unfollow', sanghFollow.unfollowSangh);
+// Home + Minis post menus: which Sanghs does this user follow
+router.get('/following/:userId', sanghFollow.getFollowingSanghs);
     // Get all Sangh
     router.get('/sangh/all', getAllSangh);
   // Get all Sangh

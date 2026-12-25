@@ -1,3 +1,4 @@
+const { escapeRegex } = require("../../utils/searchQuery");
 const asyncHandler = require('express-async-handler');
 const Panch = require('../../model/SanghModels/panchModel');
 const User = require('../../model/UserRegistrationModels/userModel')
@@ -328,7 +329,7 @@ const getAllPanchGroups = asyncHandler(async (req, res) => {
 
     // Agar panchName diya ho, to uske hisaab se regex search laga do
     if (panchName) {
-      query.name = { $regex: panchName, $options: 'i' }; // case-insensitive search on 'name' field
+      query.name = { $regex: escapeRegex(panchName), $options: 'i' }; // case-insensitive search on 'name' field
     }
 
     const panchGroups = await Panch.find(query)

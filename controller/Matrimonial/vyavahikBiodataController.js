@@ -768,30 +768,29 @@ const getAllBiodatas = async (req, res) => {
     // Search Parameters
     const { age, name, gotra, panth, mulJain, upJati, dobPlace } = req.query;
     if (name) {
-      filter.name = { $regex: name, $options: "i" };
+      filter.name = { $regex: escapeRegex(String(name)), $options: "i" };
     }
     if (age) {
       filter.age = age;
     }
     if (gotra) {
-      filter.gotra = { $regex: gotra, $options: "i" };
+      filter.gotra = { $regex: escapeRegex(String(gotra)), $options: "i" };
     }
     if (panth) {
-      filter.panth = { $regex: panth, $options: "i" };
+      filter.panth = { $regex: escapeRegex(String(panth)), $options: "i" };
     }
     if (mulJain) {
-      filter.mulJain = { $regex: mulJain, $options: "i" };
+      filter.mulJain = { $regex: escapeRegex(String(mulJain)), $options: "i" };
     }
     if (upJati) {
-      filter.upJati = { $regex: upJati, $options: "i" };
+      filter.upJati = { $regex: escapeRegex(String(upJati)), $options: "i" };
     }
     if (dobPlace) {
-      filter.dobPlace = { $regex: dobPlace, $options: "i" };
+      filter.dobPlace = { $regex: escapeRegex(String(dobPlace)), $options: "i" };
     }
-    const biodatas = await VyavahikBiodata.find(filter).populate(
-      "userId",
-      "firstName lastName fullName profilePicture",
-    );
+    const biodatas = await VyavahikBiodata.find(filter)
+      .populate("userId", "firstName lastName fullName profilePicture")
+      .lean(); // ⚡ plain objects — same JSON, kam memory/CPU
     res.status(200).json({
       success: true,
       data: biodatas,
@@ -1943,11 +1942,11 @@ const getAllBiodata = async (req, res) => {
 
     // ── Filters ──────────────────────────────────────────────────
     if (gender) filter.gender = gender;
-    if (city) filter["addressInfo.city"] = new RegExp(city, "i");
-    if (state) filter["addressInfo.state"] = new RegExp(state, "i");
-    if (mulJain) filter["communityInfo.mulJain"] = new RegExp(mulJain, "i");
-    if (panth) filter["communityInfo.panth"] = new RegExp(panth, "i");
-    if (caste) filter["communityInfo.caste"] = new RegExp(caste, "i");
+    if (city) filter["addressInfo.city"] = new RegExp(escapeRegex(String(city)), "i");
+    if (state) filter["addressInfo.state"] = new RegExp(escapeRegex(String(state)), "i");
+    if (mulJain) filter["communityInfo.mulJain"] = new RegExp(escapeRegex(String(mulJain)), "i");
+    if (panth) filter["communityInfo.panth"] = new RegExp(escapeRegex(String(panth)), "i");
+    if (caste) filter["communityInfo.caste"] = new RegExp(escapeRegex(String(caste)), "i");
     if (maritalStatus) filter["marriageInfo.marriageType"] = maritalStatus;
 
     // age filter via dob range

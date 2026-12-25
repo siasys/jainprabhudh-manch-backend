@@ -18,6 +18,22 @@ const fs = require("fs");
 const { default: axios } = require("axios");
 const sharp = require("sharp");
 const { toMemberAddress } = require("../../helpers/locationHelper");
+const memoCache = require("../../utils/memoCache");
+
+// ⚡ PERF: list screens (Sangh / Veer Sena / level-wise) ko har sangh ka sirf
+// naam, level, type, location aur officeBearers chahiye. Ye bhaari arrays
+// ?slim=1 par nahi bheje jaate (har member + payment ka data MBs me jata tha).
+const SANGH_SLIM_EXCLUDE = [
+  "members",
+  "honoraryMembers",
+  "receivedPayments",
+  "panches",
+  "sanghTeams",
+  "followers",
+  "stories",
+  "posts",
+];
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Helper Functions
 const formatFullName = (firstName, lastName) => {
@@ -654,38 +670,107 @@ const getAllSangh = asyncHandler(async (req, res) => {
 const getAllSanghs = asyncHandler(async (req, res) => {
   try {
     const { query, level, sanghType, state, district, city } = req.query;
+    const isSlim = req.query.slim === "1" || req.query.slim === "true";
+    // 2.2.7: a slim list may keep "panches" (Panch Chaupal needs only the
+    // Panch names and photos, not members or payments). Only this one array
+    // can be asked back; everything else stays out.
+    const includePanches = String(req.query.include || "")
+      .split(",")
+      .map((x) => x.trim())
+      .includes("panches");
+    // 2.2.7: only Sanghs that have at least one Panch (Panch Chaupal list)
+    const onlyWithPanches =
+      req.query.hasPanches === "1" || req.query.hasPanches === "true";
 
     // Base criteria — optional direct filters (sab optional, na aaye to ignore)
     const searchCriteria = {};
 
     if (level) searchCriteria.level = level;
     if (sanghType) searchCriteria.sanghType = sanghType;
-    if (state) searchCriteria["location.state"] = new RegExp(`^${state}$`, "i");
+    if (state)
+      searchCriteria["location.state"] = new RegExp(
+        `^${escapeRegex(state)}$`,
+        "i",
+      );
     if (district)
-      searchCriteria["location.district"] = new RegExp(`^${district}$`, "i");
-    if (city) searchCriteria["location.city"] = new RegExp(`^${city}$`, "i");
+      searchCriteria["location.district"] = new RegExp(
+        `^${escapeRegex(district)}$`,
+        "i",
+      );
+    if (city)
+      searchCriteria["location.city"] = new RegExp(
+        `^${escapeRegex(city)}$`,
+        "i",
+      );
 
     // Text search (jaisa pehle tha) — par ab location keys SAHI tarike se
     if (query) {
+      const q = escapeRegex(query);
       searchCriteria.$or = [
-        { name: { $regex: query, $options: "i" } },
-        { "location.country": { $regex: query, $options: "i" } },
-        { "location.state": { $regex: query, $options: "i" } },
-        { "location.district": { $regex: query, $options: "i" } },
-        { "location.city": { $regex: query, $options: "i" } },
-        { "location.area": { $regex: query, $options: "i" } },
+        { name: { $regex: q, $options: "i" } },
+        { "location.country": { $regex: q, $options: "i" } },
+        { "location.state": { $regex: q, $options: "i" } },
+        { "location.district": { $regex: q, $options: "i" } },
+        { "location.city": { $regex: q, $options: "i" } },
+        { "location.area": { $regex: q, $options: "i" } },
       ];
     }
 
-    // .lean() -> plain JS objects, Mongoose overhead nahi -> fast & light
-    const sanghs = await HierarchicalSangh.find(searchCriteria).lean();
+    if (onlyWithPanches) searchCriteria["panches.0"] = { $exists: true };
+
+    let sanghs;
+    if (isSlim) {
+      // ⚡ slim: bhaari arrays bahar, sirf member count. 60s cache — sab users
+      // ke liye same list hai; koi sangh write hote hi cache saaf (route me).
+      const cacheKey =
+        "sanghs:all:" +
+        JSON.stringify({
+          query,
+          level,
+          sanghType,
+          state,
+          district,
+          city,
+          includePanches,
+          onlyWithPanches,
+        });
+      sanghs = await memoCache.remember(cacheKey, 60 * 1000, async () => {
+        const projection = {};
+        SANGH_SLIM_EXCLUDE.forEach((f) => {
+          if (f === "panches" && includePanches) return;
+          projection[f] = 0;
+        });
+        const rows = await HierarchicalSangh.aggregate([
+          { $match: searchCriteria },
+          {
+            $addFields: {
+              totalMembers: { $size: { $ifNull: ["$members", []] } },
+              totalFollowers: { $size: { $ifNull: ["$followers", []] } },
+            },
+          },
+          { $project: projection },
+        ]);
+        rows.forEach((sangh) => {
+          (sangh.officeBearers || []).forEach((bearer) => {
+            if (bearer.photo) bearer.photo = convertS3UrlToCDN(bearer.photo);
+          });
+        });
+        return rows;
+      });
+      // cached array ko sort se mutate na karein
+      sanghs = sanghs.slice();
+    } else {
+      // .lean() -> plain JS objects, Mongoose overhead nahi -> fast & light
+      sanghs = await HierarchicalSangh.find(searchCriteria).lean();
+    }
 
     if (!sanghs.length) {
       return errorResponse(res, "No Sangh found", 404);
     }
 
     // Convert S3 URLs to CDN URLs for each officeBearer's photo (SAME as before)
-    sanghs.forEach((sangh) => {
+    // (slim rows cache me pehle hi convert ho chuke hain)
+    if (!isSlim) sanghs.forEach((sangh) => {
       if (sangh.officeBearers && sangh.officeBearers.length > 0) {
         sangh.officeBearers.forEach((bearer) => {
           if (bearer.photo) {
@@ -696,7 +781,7 @@ const getAllSanghs = asyncHandler(async (req, res) => {
     });
 
     // Sort the Sanghs to bring matching results first (SAME as before)
-    sanghs.sort((a, b) => {
+    if (query) sanghs.sort((a, b) => {
       const queryLower = query ? query.toLowerCase() : "";
 
       const aMatch =
@@ -1513,10 +1598,21 @@ const updateHierarchicalSangh = asyncHandler(async (req, res) => {
     // Build update fields
     const updateFields = {};
     if (name) updateFields["officeBearers.$[elemTarget].name"] = name;
+    // 2.2.7: write to the fields the office bearer schema really has.
+    // mobileNumber, pinCode and a plain-text address were set on paths the
+    // schema does not define, so Mongoose dropped them and the save
+    // "worked" without storing anything.
     if (mobileNumber)
-      updateFields["officeBearers.$[elemTarget].mobileNumber"] = mobileNumber;
-    if (address) updateFields["officeBearers.$[elemTarget].address"] = address;
-    if (pinCode) updateFields["officeBearers.$[elemTarget].pinCode"] = pinCode;
+      updateFields["officeBearers.$[elemTarget].phoneNumber"] = String(
+        mobileNumber,
+      ).trim();
+    if (typeof address === "string" && address.trim())
+      updateFields["officeBearers.$[elemTarget].address.street"] =
+        address.trim();
+    if (pinCode)
+      updateFields["officeBearers.$[elemTarget].address.pincode"] = String(
+        pinCode,
+      ).trim();
     if (paymentStatus)
       updateFields["officeBearers.$[elemTarget].paymentStatus"] = paymentStatus;
     if (req.body.description)
@@ -1525,6 +1621,8 @@ const updateHierarchicalSangh = asyncHandler(async (req, res) => {
     if (req.files?.[`${role}Photo`]) {
       const photo = convertS3UrlToCDN(req.files[`${role}Photo`][0].location);
       updateFields["officeBearers.$[elemTarget].photo"] = photo;
+      // 2.2.7: the schema keeps the picture in userImage (photo is dropped)
+      updateFields["officeBearers.$[elemTarget].userImage"] = photo;
     }
 
     // if (req.files?.[`${role}JainAadhar`]) {
@@ -2754,7 +2852,7 @@ const getSanghMembers = asyncHandler(async (req, res) => {
 
     // Apply search filter if provided
     if (search) {
-      const searchRegex = new RegExp(search, "i");
+      const searchRegex = new RegExp(escapeRegex(search), "i");
       members = members.filter(
         (member) =>
           searchRegex.test(member.name) ||

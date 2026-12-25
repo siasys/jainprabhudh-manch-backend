@@ -17,6 +17,14 @@ const { panchGroupDocs } = require('../../middlewares/upload');
 // Protect all routes
 router.use(authenticate);
 
+// 2.2.7: the Sangh list (slim, with Panch names) is cached for 60 s. Any
+// Panch write clears it, so a new or removed Panch shows at once.
+const memoCache = require('../../utils/memoCache');
+router.use((req, res, next) => {
+    if (req.method !== 'GET') memoCache.clearPrefix('sanghs:');
+    next();
+});
+
 // Validate Sangh ID
 // router.get('/validate/:sanghId', validateSangh);
 

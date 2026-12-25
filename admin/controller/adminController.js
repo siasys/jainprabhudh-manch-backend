@@ -1,16 +1,21 @@
 const asyncHandler = require("express-async-handler");
 const Admin = require("../model/adminModel");
 
+// H7 (security.md): never log or send the password back.
+const withoutPassword = (doc) => {
+  const obj = doc && typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
+  delete obj.password;
+  return obj;
+};
+
 
 // register Api
 const adminUser = asyncHandler(async (req, res) =>{
   const email = req.body.email;
-  console.log(email);
   const findUser = await Admin.find({email: email});
-  console.log(findUser);
     if(findUser.length===0){
     const newUser = await Admin.create(req.body);
-    res.json(newUser);
+    res.json(withoutPassword(newUser));
   } else {
     throw new Error("User Already Exists");
   }
@@ -19,13 +24,12 @@ const adminUser = asyncHandler(async (req, res) =>{
 // LOGIN API 
 const adminLogin = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
-  console.log(email, password);
 
   const admin = await Admin.findOne({ email: email });
 
   if (admin) {
     if (admin.password === password) {
-      res.json({ message: 'Login successful', admin: admin });
+      res.json({ message: 'Login successful', admin: withoutPassword(admin) });
     } else {
       res.status(401).json({ error: 'Invalid password' });
     }

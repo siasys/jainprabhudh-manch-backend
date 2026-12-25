@@ -12,6 +12,7 @@ const {
   getScoreHistory,
   submitMonthlyForm,
   getLeaderboard,
+  getSanghRank,
   getScoreConfig,
   triggerDaily,
   triggerMonthly,
@@ -29,6 +30,12 @@ const {
 
 // saari routes par auth zaroori
 router.use(authMiddleware);
+// ⚡ leaderboard cache: form submit / manual trigger ke baad turant saaf
+const memoCache = require("../../utils/memoCache");
+router.use((req, res, next) => {
+  if (req.method !== "GET") memoCache.clearPrefix("score:");
+  next();
+});
 
 // ── CONFIG ──────────────────────────────────────────────────────────────
 // GET /api/score/config — point table, donation slabs, distribution %
@@ -63,5 +70,8 @@ router.get("/yearly/:sanghId", getYearlyScore);
 
 // GET /api/score/history/:sanghId?periodType=daily&limit=30
 router.get("/history/:sanghId", getScoreHistory);
+
+// GET /api/score/rank/:sanghId?periodType=monthly — asli rank (overall / type / level)
+router.get("/rank/:sanghId", getSanghRank);
 
 module.exports = router;

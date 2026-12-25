@@ -32,7 +32,7 @@ const OWN_POST_PIN_MS = 6 * 60 * 60 * 1000;
 
 // Same populate as the old feeds, so the app renders the new feed unchanged.
 const PEOPLE_FIELDS =
-  "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName";
+  "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus";
 const populatePosts = (query) =>
   query
     .populate("user", `${PEOPLE_FIELDS} accountStatus`)
@@ -109,7 +109,7 @@ const recommend = async ({
     catalog,
     deactivated,
   ] = await Promise.all([
-    User.findById(uid, { location: 1 }).lean(),
+    User.findById(uid, { location: 1, notInterestedPosts: 1 }).lean(),
     Block.find({ $or: [{ blocker: uid }, { blocked: uid }] }).lean(),
     Report.find({ reportedBy: uid, postId: { $ne: null } })
       .select("postId")
@@ -133,6 +133,8 @@ const recommend = async ({
     ),
   );
   const reported = new Set(reportDocs.map((r) => String(r.postId)));
+  // ✅ NEW: posts the user marked "Not interested" never come back
+  for (const pid of user?.notInterestedPosts || []) reported.add(String(pid));
   const excluded = new Set(validIds(excludeIds, MAX_EXCLUDE_IDS));
   const following = new Set(follows.map((f) => String(f.following)));
   const ctx = buildUserContext(interestDoc, following);

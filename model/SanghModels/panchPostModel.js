@@ -88,6 +88,12 @@ const panchPostSchema = new mongoose.Schema({
 // panchPostSchema.index({ postedByMemberId: 1 });
 // panchPostSchema.index({ createdAt: -1 });
 // panchPostSchema.index({ isHidden: 1 });
+// ✅ NEW (2.2.0, item 18): Panch Chaupal opened slowly because these lists had
+// no index at all (full scan + in-memory sort on every open).
+//   GET /panch-posts/posts/feed      -> { isHidden: false } sort createdAt desc
+//   GET /panch-posts/:panchId/posts  -> { panchId, isHidden: false } sort createdAt desc
+panchPostSchema.index({ isHidden: 1, createdAt: -1 });
+panchPostSchema.index({ panchId: 1, isHidden: 1, createdAt: -1 });
 
 // Virtuals
 panchPostSchema.virtual('likeCount').get(function() {

@@ -14,7 +14,8 @@
 require("dotenv").config();
 const mongoose = require("mongoose");
 
-const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
+const MONGO_URI =
+  process.env.MONGODB_URI || process.env.MONGO_URI || process.env.MONGODB_URL; // index.js uses MONGODB_URL
 
 async function run() {
   if (!MONGO_URI) {
@@ -58,6 +59,24 @@ async function run() {
 
     // ---- DONATION ----
     ["donations", { createdAt: -1 }, { name: "donation_createdAt" }],
+
+    // ---- 2.2.0: Explore search (items 6, 14, 24) ----
+    // Names match what Mongoose would make from the model, so no duplicates.
+    ["posts", { "postLocation.city": 1, createdAt: -1 }, { name: "postLocation.city_1_createdAt_-1" }],
+    ["posts", { "postLocation.name": 1, createdAt: -1 }, { name: "postLocation.name_1_createdAt_-1" }],
+    ["posts", { hashtags: 1, createdAt: -1 }, { name: "hashtags_1_createdAt_-1" }],
+
+    // ---- 2.2.0: Panch Chaupal (item 18) ----
+    ["panchposts", { isHidden: 1, createdAt: -1 }, { name: "isHidden_1_createdAt_-1" }],
+    ["panchposts", { panchId: 1, isHidden: 1, createdAt: -1 }, { name: "panchId_1_isHidden_1_createdAt_-1" }],
+    ["panches", { sanghId: 1, status: 1 }, { name: "sanghId_1_status_1" }],
+
+    // ---- 2.2.0: stories + highlights (item 37) ----
+    ["stories", { userId: 1, createdAt: -1 }, { name: "userId_1_createdAt_-1" }],
+    ["stories", { createdAt: 1 }, { name: "createdAt_1" }],
+    ["highlights", { user: 1, createdAt: -1 }, { name: "user_1_createdAt_-1" }],
+    ["highlights", { stories: 1 }, { name: "stories_1" }],
+    // users.username (unique) is created by scripts/backfillUsernames.js --apply
   ];
 
   for (const [coll, keys, opts] of jobs) {

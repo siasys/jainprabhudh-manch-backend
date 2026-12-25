@@ -43,6 +43,23 @@ const userSchema = new mongoose.Schema(
     businessName: {
       type: String,
     },
+    // ✅ NEW (2.2.0, item 35): job role / designation shown on the profile
+    jobRole: {
+      type: String,
+      trim: true,
+      maxlength: 60,
+    },
+    // ✅ NEW (2.2.0, item 38): unique @username. No default on purpose: the
+    // unique index is sparse, so users without a username are simply skipped
+    // (a null value would count as a duplicate).
+    username: {
+      type: String,
+      lowercase: true,
+      trim: true,
+    },
+    usernameChangedAt: {
+      type: Date,
+    },
     businessDate: {
       type: Date,
     },
@@ -268,6 +285,21 @@ const userSchema = new mongoose.Schema(
         ref: "User",
       },
     ],
+    // ✅ NEW: Posts the user marked "Not interested" (Minis) — hidden from them
+    notInterestedPosts: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Post",
+      },
+    ],
+    // ✅ NEW: Close friends list — posts/stories with visibility "close_friends"
+    // are shown only to these users (utils/visibility.js)
+    closeFriends: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+      },
+    ],
     activity: {
       likes: [
         {
@@ -484,6 +516,23 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.pre("save", hashPassword);
+
+// ✅ NEW (2.2.0, item 38): every new user gets a username made from the name
+// (rajjain, rajjain2, ...) when signup did not send one. Covers every signup
+// path that creates users with User.create / new User().save().
+userSchema.pre("save", async function () {
+  if (!this.isNew || this.username) return;
+  try {
+    const { baseForUser, generateUniqueUsername } = require("../../utils/username");
+    const Model = this.constructor;
+    this.username = await generateUniqueUsername(baseForUser(this), async (name) =>
+      Boolean(await Model.exists({ username: name })),
+    );
+  } catch (err) {
+    // Never block a signup because of the username; backfill script fixes it later.
+    console.warn("⚠️ username auto-create skipped:", err.message);
+  }
+});
 userSchema.methods.isPasswordMatched = isPasswordMatched;
 
 // Update indexes to match schema changes
@@ -507,6 +556,13 @@ userSchema.index({ email: 1 }, { name: "perf_email" });
 userSchema.index(
   { accountType: 1, jainAadharStatus: 1, createdAt: -1 },
   { name: "perf_type_aadhar_created" },
+);
+
+// ✅ NEW (2.2.0, item 38): unique usernames. Sparse = users without one are
+// not in the index. Name fixed so scripts/backfillUsernames.js creates the same one.
+userSchema.index(
+  { username: 1 },
+  { unique: true, sparse: true, name: "username_1" },
 );
 
 userSchema.methods.incrementLoginAttempts = async function () {

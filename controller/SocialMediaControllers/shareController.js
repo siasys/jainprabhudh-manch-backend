@@ -24,9 +24,9 @@ const GUEST_COMMENT_LIMIT = 3;
 // isPrivate: agar userModel me private account ka field hai to use hoga,
 // nahi hai to undefined rahega aur koi asar nahi padega.
 const USER_FIELDS =
-  "firstName lastName fullName profilePicture accountType accountStatus businessName sadhuName tirthName isPrivate";
+  "firstName lastName fullName profilePicture accountType accountStatus businessName sadhuName tirthName isPrivate username jainAadharStatus";
 const COMMENT_USER_FIELDS =
-  "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName";
+  "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus";
 
 // ─────────────────────────────────────────────
 // Helpers
@@ -68,6 +68,8 @@ const buildAuthor = (post) => {
     _id: post.user?._id,
     name: getDisplayName(post.user),
     profilePicture: post.user?.profilePicture || null,
+    username: post.user?.username || null,
+    jainAadharStatus: post.user?.jainAadharStatus || null,
     accountType: post.user?.accountType || "user",
     isSangh: false,
   };
@@ -223,6 +225,8 @@ const getPublicPost = asyncHandler(async (req, res) => {
             _id: c.user?._id || null,
             name: getDisplayName(c.user),
             profilePicture: c.user?.profilePicture || null,
+            username: c.user?.username || null,
+            jainAadharStatus: c.user?.jainAadharStatus || null,
           },
         })),
         hasMoreComments: commentsToSend.length < visibleComments.length,
@@ -344,6 +348,7 @@ const getPopularPool = async (reel) => {
         $match: {
           ...moreTypeMatch(reel),
           isHidden: { $ne: true },
+          visibility: { $in: [null, "public"] }, // ✅ NEW: public only (shared cache)
           ...(since ? { createdAt: { $gte: since } } : {}),
         },
       },

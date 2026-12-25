@@ -3,9 +3,12 @@ const {sendNotification, getNotifications, getUnreadNotificationCount, markAllNo
 const router = express.Router();
 
 router.post('/send', sendNotification);
-router.get('/user/:userId', getNotifications);
-router.get('/unread-count/:userId', getUnreadNotificationCount);
-router.put('/read/:userId', markAllNotificationsRead);
+// 2.2.7 build 80: an account's notifications can be read only by that account
+const { requireSelf } = require('../../utils/ownership');
+const selfParam = requireSelf((req) => req.params.userId, 'notifications');
+router.get('/user/:userId', selfParam, getNotifications);
+router.get('/unread-count/:userId', selfParam, getUnreadNotificationCount);
+router.put('/read/:userId', selfParam, markAllNotificationsRead);
 router.delete('/delete/:notificationId', deleteNotification);
 router.post("/collaborator/respond", respondToCollaboratorInvite);
 module.exports = router;

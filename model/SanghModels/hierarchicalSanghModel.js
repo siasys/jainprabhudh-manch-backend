@@ -75,6 +75,8 @@ const officeBearerSchema = new mongoose.Schema({
     pincode: String,
     country: String,
   },
+  // 2.2.7: short description the office bearer edit screen saves
+  description: String,
   appointmentDate: {
     type: Date,
     default: Date.now,
@@ -787,6 +789,9 @@ hierarchicalSanghSchema.methods.getChildSanghs = async function () {
 };
 
 // Optimize indexes for common query patterns
+// 2.2.7 build 80: Explore Sangh search sorts newest first (in-memory sort
+// of every Sangh before; see reports/search-tests.md)
+hierarchicalSanghSchema.index({ createdAt: -1 });
 hierarchicalSanghSchema.index({ level: 1 });
 hierarchicalSanghSchema.index({ parentSangh: 1 });
 hierarchicalSanghSchema.index({ state: 1 });
@@ -794,5 +799,18 @@ hierarchicalSanghSchema.index({ district: 1 });
 hierarchicalSanghSchema.index({ city: 1 });
 // Compound indexes for location-based queries
 hierarchicalSanghSchema.index({ state: 1, district: 1, city: 1 });
+// ⚡ PERF: upar wale state/district/city indexes top-level fields par the jo
+// schema me hain hi nahi (asli fields location.* hain) — isliye kabhi use nahi
+// hote the. Asli query shapes ke hisaab se indexes:
+hierarchicalSanghSchema.index({
+  level: 1,
+  sanghType: 1,
+  "location.state": 1,
+  "location.district": 1,
+});
+hierarchicalSanghSchema.index({ "location.district": 1, level: 1 });
+hierarchicalSanghSchema.index({ parentSangh: 1, status: 1 }); // getHierarchy children
+hierarchicalSanghSchema.index({ "members.userId": 1 }); // "kis sangh ka member hai"
+hierarchicalSanghSchema.index({ "officeBearers.userId": 1 });
 
 module.exports = mongoose.model("HierarchicalSangh", hierarchicalSanghSchema);

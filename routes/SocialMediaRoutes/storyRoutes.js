@@ -19,6 +19,13 @@ const {
   checkMuteStatus,
   toggleHideStory,
 } = require("../../controller/SocialMediaControllers/storyController");
+const {
+  createHighlight,
+  getUserHighlights,
+  updateHighlight,
+  deleteHighlight,
+  getMyStoryArchive,
+} = require("../../controller/SocialMediaControllers/highlightController");
 const upload = require("../../middlewares/upload");
 const { authMiddleware } = require("../../middlewares/authMiddlewares");
 const router = express.Router();
@@ -28,6 +35,14 @@ router.use(authMiddleware);
 // ✅ 1. Static routes SABSE PEHLE (koi param nahi)
 router.post("/", upload.storyUpload, createStory);
 router.get("/get", getAllStories);
+
+// ✅ NEW (2.2.0, item 37): highlights + own archive. Kept above the
+// "/:userId" and "/:storyId/..." routes so they are not caught by them.
+router.post("/highlights", createHighlight);
+router.get("/highlights/user/:userId", getUserHighlights);
+router.put("/highlights/:id", updateHighlight);
+router.delete("/highlights/:id", deleteHighlight);
+router.get("/archive/me", getMyStoryArchive);
 router.post("/toggle-hide-story", toggleHideStory);
 router.get("/muted-users", getMutedStoryUsers);
 

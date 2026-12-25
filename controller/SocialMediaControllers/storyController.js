@@ -8,9 +8,16 @@ const HierarchicalSangh = require("../../model/SanghModels/hierarchicalSanghMode
 const Friendship = require("../../model/SocialMediaModels/friendshipModel");
 const { containsBadWords } = require("../../utils/filterBadWords");
 const Notification = require("../../model/SocialMediaModels/notificationModel");
+const Block = require("../../model/Block User/Block");
 
 const { moderateImage, moderateVideo } = require("../../utils/moderation");
 const { default: mongoose } = require("mongoose");
+const {
+  parseVisibility,
+  loadViewerContext,
+  canViewItem,
+} = require("../../utils/visibility");
+const { mergeStoriesByOwner } = require("../../utils/storyGroups");
 
 const createStory = asyncHandler(async (req, res) => {
   try {
@@ -36,11 +43,33 @@ const createStory = asyncHandler(async (req, res) => {
     text = safeParse(text);
     textStyle = safeParse(textStyle);
 
+    // ✅ NEW: caption + privacy for every media item of this upload
+    const { visibility, allowedUsers } = parseVisibility(req.body);
+    const rawCaption = req.body.caption;
+    let captionList = safeParse(rawCaption);
+    if (!Array.isArray(captionList)) captionList = [String(rawCaption || "")];
+    const captionAt = (i) =>
+      String(captionList[i] ?? captionList[0] ?? "").slice(0, 500);
+    const sharedPostId =
+      req.body.sharedPostId && mongoose.Types.ObjectId.isValid(req.body.sharedPostId)
+        ? new mongoose.Types.ObjectId(req.body.sharedPostId)
+        : null;
+    const extraFields = (i) => ({
+      caption: captionAt(i),
+      visibility,
+      allowedUsers,
+      ...(sharedPostId ? { sharedPost: sharedPostId } : {}),
+    });
+
     // Convert uploaded files
     const mediaFiles = req.files
       ? req.files.map((file) => ({
           location: file.location,
           type: type || "image",
+          variants: file.variants || null, // ✅ NEW (2.2.0) photo copies
+          // ✅ NEW (2.2.6): video first frame, uploaded by uploadToS3.
+          // It was made but never saved, so video stories had no thumbnail.
+          thumbnailUrl: file.thumbnailUrl || null,
         }))
       : [];
 
@@ -62,14 +91,23 @@ const createStory = asyncHandler(async (req, res) => {
             .map((id) => new mongoose.Types.ObjectId(id))
         : [];
 
+      const sizes = {};
+      ["small", "medium", "large"].forEach((k) => {
+        if (file.variants?.[k]) sizes[k] = convertS3UrlToCDN(file.variants[k]);
+      });
       mediaArray.push({
         url: cdnUrl,
+        ...sizes,
+        ...(file.thumbnailUrl
+          ? { thumbnail: convertS3UrlToCDN(file.thumbnailUrl) }
+          : {}),
         type: file.type,
         text: mediaText,
         textStyle: Array.isArray(textStyle)
           ? textStyle[index] || {}
           : textStyle || {},
         mentionUsers: mediaMentions,
+        ...extraFields(index),
         createdAt: new Date(),
       });
     }
@@ -88,16 +126,29 @@ const createStory = asyncHandler(async (req, res) => {
               .filter((id) => mongoose.Types.ObjectId.isValid(id))
               .map((id) => new mongoose.Types.ObjectId(id))
           : [],
+        ...extraFields(0),
         createdAt: new Date(),
       });
     }
 
     // 🔎 Check if existing story in last 24h
+    // One story ring per person: new media goes into the person's NEWEST
+    // record that is still open (made in the last 24 h, not in a highlight),
+    // and for a Sangh story only into that same Sangh's record. The 24 h
+    // window stays: getAllStories / getStoriesByUser read records of the
+    // last 48 h only, and it keeps one record from growing for ever. Two
+    // live records can still exist (after a highlight, or across the 24 h
+    // line); the feed merges them into one entry (mergeStoriesByOwner).
     const existingStory = await Story.findOne({
       userId,
       isSanghStory: isSanghStory === "true",
+      ...(isSanghStory === "true" && sanghId && mongoose.Types.ObjectId.isValid(sanghId)
+        ? { sanghId }
+        : {}),
       createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
-    });
+      // ✅ NEW (2.2.0): new media never goes into a story that is already in a highlight
+      isHighlighted: { $ne: true },
+    }).sort({ createdAt: -1 });
 
     let savedStory;
 
@@ -123,7 +174,22 @@ const createStory = asyncHandler(async (req, res) => {
       });
     }
 
-    const senderUser = await User.findById(userId).select("fullName");
+    const senderUser = await User.findById(userId).select(
+      "fullName firstName businessName sadhuName tirthName accountType",
+    );
+    // Same name rule as the push hook (business / sadhu / tirth accounts have
+    // no fullName, which made "undefined mentioned you in a story").
+    const senderName =
+      (senderUser?.accountType === "business"
+        ? senderUser?.businessName
+        : senderUser?.accountType === "sadhu"
+          ? senderUser?.sadhuName
+          : senderUser?.accountType === "tirth"
+            ? senderUser?.tirthName
+            : senderUser?.fullName) ||
+      senderUser?.fullName ||
+      senderUser?.firstName ||
+      "Someone";
 
     const allMentionedUserIds = new Set();
     // mediaItem ka index track karo taaki mediaId mil sake
@@ -148,27 +214,71 @@ const createStory = asyncHandler(async (req, res) => {
       }
     }
 
+    // 2.2.7 story mentions: Notification.insertMany() does NOT run the
+    // schema's post("save") hook, so mentioned people got a row in the
+    // Notifications list but never a push. Notification.create() saves each
+    // one through save(), which sends the push (with storyId + mediaId, so
+    // tapping it opens exactly this story item).
+    // Also: the story is already saved here, so a notification error must
+    // not turn the upload into a 500 (the app would say "failed" and the
+    // user would post the same story twice).
     if (allMentionedUserIds.size > 0) {
-      const notificationDocs = Array.from(allMentionedUserIds).map(
-        (mentionedId) => ({
-          senderId: userId,
-          receiverId: new mongoose.Types.ObjectId(mentionedId),
-          type: "mention",
-          message: `${senderUser.fullName} mentioned you in a story`,
-          isRead: false,
-          storyId: savedStory._id, // ✅ Story ID
-          mediaId: mentionMediaMap.get(mentionedId) || null, // ✅ Media ID
-        }),
-      );
-
-      await Notification.insertMany(notificationDocs);
+      try {
+        const mediaById = new Map(
+          savedStory.media.map((m) => [String(m._id), m]),
+        );
+        // People who blocked the poster (or were blocked) are never notified.
+        const blockRels = await Block.find({
+          $or: [
+            { blocker: userId, blocked: { $in: [...allMentionedUserIds] } },
+            { blocked: userId, blocker: { $in: [...allMentionedUserIds] } },
+          ],
+        })
+          .select("blocker blocked")
+          .lean();
+        const blockedIds = new Set(
+          blockRels.map((r) =>
+            String(r.blocker) === String(userId)
+              ? String(r.blocked)
+              : String(r.blocker),
+          ),
+        );
+        const receivers = [];
+        for (const mentionedId of allMentionedUserIds) {
+          if (blockedIds.has(mentionedId)) continue;
+          const mediaId = mentionMediaMap.get(mentionedId) || null;
+          const item = mediaId ? mediaById.get(String(mediaId)) : null;
+          // Privacy: don't notify (and so don't show the story to) someone
+          // the story's audience setting does not include.
+          if (item && (item.visibility || "public") !== "public") {
+            const ctx = await loadViewerContext(mentionedId);
+            if (!canViewItem(item, userId, ctx)) continue;
+          }
+          receivers.push({ mentionedId, mediaId });
+        }
+        await Promise.allSettled(
+          receivers.map(({ mentionedId, mediaId }) =>
+            Notification.create({
+              senderId: userId,
+              receiverId: new mongoose.Types.ObjectId(mentionedId),
+              type: "mention",
+              message: `${senderName} mentioned you in a story`,
+              isRead: false,
+              storyId: savedStory._id, // ✅ Story ID
+              mediaId, // ✅ Media ID
+            }),
+          ),
+        );
+      } catch (notifyErr) {
+        console.error("Story mention notification error:", notifyErr.message);
+      }
     }
     // 📌 Populate mentionUsers properly
     const populatedStory = await Story.findById(savedStory._id)
-      .populate("userId", "fullName profilePicture")
+      .populate("userId", "fullName profilePicture username jainAadharStatus")
       .populate(
         "media.mentionUsers",
-        "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+        "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       );
 
     res.status(201).json({
@@ -231,20 +341,26 @@ const getAllStories = asyncHandler(async (req, res) => {
 
     const storyUserIds = new Set([...followingIds, ...followerIds, userId]);
 
-    // ✅ Fetch stories WITHOUT createdAt filter
+    // ✅ (2.2.0) Only story docs from the last 48 h can still hold media from
+    // the last 24 h (media is added to a doc for at most 24 h after it is made).
+    // Older docs are kept for highlights / archive, so they are skipped here.
     const stories = await Story.find({
       userId: {
         $in: Array.from(storyUserIds),
         $nin: hiddenByUserIds,
       },
       _id: { $nin: hideStoryIds },
+      createdAt: { $gte: new Date(Date.now() - 48 * 60 * 60 * 1000) },
     })
       .populate(
         "userId",
-        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName",
+        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
-      .populate("media.mentionUsers", "fullName profilePicture _id");
+      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus");
+
+    // ✅ NEW: privacy — the logged-in viewer only gets media they may see
+    const viewerCtx = await loadViewerContext(req.user._id);
 
     // ✅ MEDIA LEVEL 24h FILTER
     const filteredStories = stories
@@ -254,7 +370,8 @@ const getAllStories = asyncHandler(async (req, res) => {
         const filteredMedia = storyObj.media.filter(
           (mediaItem) =>
             mediaItem.createdAt &&
-            new Date(mediaItem.createdAt) >= twentyFourHoursAgo,
+            new Date(mediaItem.createdAt) >= twentyFourHoursAgo &&
+            canViewItem(mediaItem, story.userId, viewerCtx),
         );
 
         if (filteredMedia.length === 0) return null;
@@ -267,10 +384,14 @@ const getAllStories = asyncHandler(async (req, res) => {
       })
       .filter(Boolean);
 
+    // One entry per person: a person's records are merged (each media item
+    // keeps its record id in _storyId). See utils/storyGroups.js.
+    const mergedStories = mergeStoriesByOwner(filteredStories);
+
     res.status(200).json({
       success: true,
-      count: filteredStories.length,
-      data: filteredStories,
+      count: mergedStories.length,
+      data: mergedStories,
     });
   } catch (error) {
     console.error("Error fetching stories:", error);
@@ -311,17 +432,21 @@ const getStoriesByUser = asyncHandler(async (req, res) => {
       });
     }
 
-    // ✅ Fetch WITHOUT createdAt filter
+    // ✅ (2.2.0) last 48 h of story docs only (see getAllStories)
     const stories = await Story.find({
       userId: targetUserId,
       _id: { $nin: hideStoryIds },
+      createdAt: { $gte: new Date(Date.now() - 48 * 60 * 60 * 1000) },
     })
       .populate(
         "userId",
-        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName",
+        "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
-      .populate("media.mentionUsers", "fullName profilePicture _id");
+      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus");
+
+    // ✅ NEW: privacy — the logged-in viewer only gets media they may see
+    const viewerCtx = await loadViewerContext(req.user._id);
 
     // ✅ MEDIA LEVEL FILTER
     const filteredStories = stories
@@ -329,7 +454,8 @@ const getStoriesByUser = asyncHandler(async (req, res) => {
         const filteredMedia = story.media.filter(
           (mediaItem) =>
             mediaItem.createdAt &&
-            new Date(mediaItem.createdAt) >= twentyFourHoursAgo,
+            new Date(mediaItem.createdAt) >= twentyFourHoursAgo &&
+            canViewItem(mediaItem, story.userId, viewerCtx),
         );
 
         if (filteredMedia.length === 0) return null;
@@ -409,7 +535,17 @@ const deleteStoryMedia = asyncHandler(async (req, res) => {
     const userId = req.user._id;
     const userRole = req.user.role;
 
-    const story = await Story.findById(storyId);
+    let story = await Story.findById(storyId);
+    // The feed merges a person's records into one entry whose _id is the
+    // newest record. An app build that sends that id for an item of an
+    // older record is pointed to the record that really holds the item.
+    if (
+      (!story || !story.media.id(mediaId)) &&
+      mongoose.Types.ObjectId.isValid(mediaId)
+    ) {
+      const holder = await Story.findOne({ "media._id": mediaId });
+      if (holder) story = holder;
+    }
     if (!story) {
       return res.status(404).json({
         success: false,
@@ -438,15 +574,17 @@ const deleteStoryMedia = asyncHandler(async (req, res) => {
 
     // If no media left, delete entire story
     if (story.media.length === 0) {
-      await Story.findByIdAndDelete(storyId);
+      // story._id: the record that held the item (may differ from the
+      // :storyId in the URL, see above)
+      await Story.findByIdAndDelete(story._id);
 
       // Remove story reference from User
       await User.findByIdAndUpdate(story.userId, {
-        $pull: { story: storyId },
+        $pull: { story: story._id },
       });
 
       // Delete related story reports
-      await StoryReport.deleteMany({ storyId: storyId });
+      await StoryReport.deleteMany({ storyId: story._id });
 
       return res.json({
         success: true,
@@ -599,7 +737,7 @@ const getStoryViews = asyncHandler(async (req, res) => {
   await story.populate({
     path: "media.views.userId",
     select:
-      "fullName profilePicture accountType accountStatus sadhuName tirthName businessName",
+      "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
   });
 
   // Get the populated media again
@@ -626,6 +764,8 @@ const getStoryViews = asyncHandler(async (req, res) => {
         name: displayName,
         accountType: v.userId.accountType,
         profilePicture: v.userId.profilePicture,
+        username: v.userId.username,
+        jainAadharStatus: v.userId.jainAadharStatus,
         viewedAt: v.viewedAt,
       };
     }),
@@ -703,7 +843,7 @@ const getStoryMediaLikes = asyncHandler(async (req, res) => {
   const story = await Story.findById(storyId).populate({
     path: "media.likes.userId",
     select:
-      "fullName profilePicture accountType businessName sadhuName tirthName",
+      "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
   });
 
   if (!story) {
@@ -870,7 +1010,7 @@ const getStoryMediaComments = asyncHandler(async (req, res) => {
   const story = await Story.findById(storyId).populate({
     path: "media.comments.userId",
     select:
-      "fullName profilePicture accountType businessName sadhuName tirthName",
+      "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
   });
 
   if (!story) {
@@ -988,7 +1128,7 @@ const getMutedStoryUsers = asyncHandler(async (req, res) => {
   const user = await User.findById(currentUserId).populate({
     path: "mutedStoryUsers",
     select:
-      "fullName profilePicture accountType businessName sadhuName tirthName",
+      "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
   });
 
   if (!user) {
