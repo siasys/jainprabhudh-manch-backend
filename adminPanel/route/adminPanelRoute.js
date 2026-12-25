@@ -15,6 +15,8 @@ const feedback = require("../controller/adminFeedbackController");
 const matrimonial = require("../controller/adminMatrimonialController");
 const tirth = require("../controller/adminTirthController");
 const tirthSettlement = require("../../controller/TirthControllers/tirthDonationController");
+// NEW (25 Dec 2026): Employment consultant call refund requests
+const consultantRefund = require("../controller/adminConsultantRefundController");
 
 /* ───────────── PUBLIC ───────────── */
 router.post("/auth/login", auth.login);
@@ -176,5 +178,12 @@ router.put(
   tirthSettlement.markSettled,
 );
 
+
+/* ───────────── NEW: EMPLOYMENT CALL REFUNDS ─────────────
+   Accept = Razorpay refund to the user's original payment mode. Reject = nothing sent (user sees the reason). */
+router.get("/consultant-refunds/stats", can("refund.view"), consultantRefund.getRefundStats);
+router.get("/consultant-refunds", can("refund.view"), consultantRefund.listRefundRequests);
+router.get("/consultant-refunds/:id", can("refund.view"), consultantRefund.getRefundRequestDetail);
+router.put("/consultant-refunds/:id/review", can("refund.review"), consultantRefund.reviewRefundRequest);
 
 module.exports = router;

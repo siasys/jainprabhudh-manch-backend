@@ -1,0 +1,13 @@
+{
+  "name": "jaintva-localdev",
+  "private": true,
+  "description": "Local-only test setup: a local MongoDB with seed data. Not used by the live server.",
+  "scripts": {
+    "db": "node start-local-db.js",
+    "seed": "node seed.js",
+    "server": "node start-backend.js"
+  },
+  "dependencies": {
+    "mongodb-memory-server": "^10.1.4"
+  }
+}

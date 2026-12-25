@@ -1030,14 +1030,13 @@ const voteOnPoll = async (req, res) => {
     const multi = post.allowMultiple === true;
     let action;
 
-    if (hasVoteOn(optIdx) && !multi) {
-      // Single choice: each person votes once. Tapping the option you
-      // already chose keeps that vote (nothing changes).
+    // 2.2.9: a poll vote is final. Single choice: once voted, nothing
+    // changes. Multi choice: a picked option stays picked (options not yet
+    // picked can still be added). The answer carries the current poll, so
+    // the app shows it unchanged.
+    const votedAny = post.pollOptions.some((_, i) => hasVoteOn(i));
+    if (hasVoteOn(optIdx) || (!multi && votedAny)) {
       action = "unchanged";
-    } else if (hasVoteOn(optIdx)) {
-      // Multi choice: tapping a chosen option removes just that one
-      removeVoteFrom(optIdx);
-      action = "unvoted";
     } else if (multi) {
       post.pollVotes.get(keyOf(optIdx)).push(voterId);
       action = "voted";

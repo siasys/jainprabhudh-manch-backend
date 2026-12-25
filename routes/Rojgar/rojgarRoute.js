@@ -146,6 +146,33 @@ router.patch(
   authMiddleware,
   consultant.updateBooking,
 );
+// NEW (25 Dec, refund by request): user asks -> admin accepts / rejects -> refund to the
+// original payment mode. No wallet. "/consultants/:id..." se upar.
+router.get("/consultants/refunds", authMiddleware, consultant.getRefunds);
+router.post("/consultants/refunds", authMiddleware, consultant.createRefundRequest);
+// OPTIONAL: refund screen for admins inside the app (own files; delete this line + the 2 files to remove)
+router.use("/consultants/admin/refunds", require("./consultantRefundAdminRoute"));
+// NEW: Razorpay payment — "/consultants/pay/..." ko "/consultants/:id..." se upar rakhna
+router.post(
+  "/consultants/pay/extension-order",
+  authMiddleware,
+  consultant.createExtensionOrder,
+);
+router.post(
+  "/consultants/pay/verify",
+  authMiddleware,
+  consultant.verifyPayment,
+);
+router.post(
+  "/consultants/pay/:paymentId/release",
+  authMiddleware,
+  consultant.releasePayment,
+);
+router.post(
+  "/consultants/:id/pay/order",
+  authMiddleware,
+  consultant.createCallOrder,
+);
 router.patch(
   "/consultants/call-requests/:reqId",
   authMiddleware,

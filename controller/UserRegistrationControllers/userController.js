@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const User = require("../../model/UserRegistrationModels/userModel");
+const { syncPersonNameFields, isPersonAccount } = require("../../utils/nameSync");
 const JainAadharApplication = require("../../model/UserRegistrationModels/jainAadharModel");
 const ScreenTime = require("../../model/UserRegistrationModels/screenTimeModel");
 const Block = require("../../model/Block User/Block");
@@ -372,7 +373,11 @@ const registerFinalUser = asyncHandler(async (req, res) => {
   // ✅ NEW (2.2.0, item 38): optional username at signup. If not sent, the
   // user model creates one from the name (rajjain, rajjain2, ...).
   let signupUsername;
-  if (requestedUsername !== undefined && requestedUsername !== null && String(requestedUsername).trim() !== "") {
+  if (
+    requestedUsername !== undefined &&
+    requestedUsername !== null &&
+    String(requestedUsername).trim() !== ""
+  ) {
     const check = validateUsername(requestedUsername);
     if (!check.valid) {
       return errorResponse(res, check.reason, 400);
@@ -700,7 +705,44 @@ const sendOtp = asyncHandler(async (req, res) => {
       return successResponse(res, {}, "Verification OTP sent on email 📧");
     } catch (err) {
       if (err.code === 11000) {
-        return errorResponse(res, "User with this email already exists", 400);
+        // ✅ FIX: EmailVerification collection me email UNIQUE hai. Pichle signup ka
+        // VERIFIED OTP record reh jata hai (upar sirf isVerified:false delete hote hain),
+        // isliye usi email se business / sadhu / tirth account banate waqt yahan
+        // E11000 aata tha aur "User with this email already exists" dikhta tha.
+        // Yeh sirf OTP ka record hai, account nahi — purana hatao, naya banao.
+        // Ek email par ek hi personal account wala niyam registerFinalUser me
+        // pehle jaisa hi laga hai (accountType "user" par).
+        let recreated = false;
+        try {
+          await EmailVerification.deleteMany({
+            email: { $in: [email, String(email).trim().toLowerCase()] },
+          });
+          await EmailVerification.create({
+            email,
+            code: verificationCode,
+            expiresAt: codeExpiry,
+            isVerified: false,
+          });
+          recreated = true;
+        } catch (retryErr) {
+          console.error("Email OTP retry error:", retryErr);
+        }
+
+        if (!recreated) {
+          return errorResponse(res, "User with this email already exists", 400);
+        }
+
+        try {
+          await sendVerificationEmail(email, "User", verificationCode);
+          return successResponse(res, {}, "Verification OTP sent on email 📧");
+        } catch (sendErr) {
+          console.error("Email OTP send error:", sendErr);
+          return errorResponse(
+            res,
+            "Something went wrong while sending OTP",
+            500,
+          );
+        }
       }
       console.error("Email OTP error:", err);
       return errorResponse(res, "Something went wrong while sending OTP", 500);
@@ -1285,86 +1327,156 @@ const resendVerificationCode = asyncHandler(async (req, res) => {
 
   return successResponse(res, {}, "Verification code resent successfully", 200);
 });
+// ─────────────────────────────────────────────────────────────
+// MOBILE PASSWORD RESET — ek number par kai account (user/business/sadhu/tirth)
+//
+// Flow:
+//  1. POST user/password-reset         { phoneNumber, countryCode? }
+//     -> us number ke SAARE accounts par same OTP save, ek hi baar bheja jata hai
+//  2. POST user/verify-reset-password  { phoneNumber, countryCode?, code }
+//     -> OTP sahi ho to accounts ki list (id, name, accountType, emailHint)
+//  3. POST user/verify-reset-password  { phoneNumber, countryCode?, code, accountId, newPassword }
+//     -> sirf chune gaye account ka password badalta hai, OTP sab accounts se hat jata hai
+//
+// Purana app (step 3 bina accountId) bhi chalta rahega — personal account reset hota hai.
+// ─────────────────────────────────────────────────────────────
+const RESET_CODE_TTL_MIN = 30;
+const RESET_MAX_ATTEMPTS = 5;
+
+// Ek hi number DB me alag format me ho sakta hai:
+// "9876543210", "+919876543210", Australia ka "412345678", "+14155551234"
+const resetPhoneCandidates = (raw, countryCode) => {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (!digits) return [];
+  const last10 = digits.slice(-10);
+  const list = [digits, `+${digits}`, last10, `+91${last10}`];
+  const ccDigits = String(countryCode || "").replace(/\D/g, "");
+  if (ccDigits) list.push(`+${ccDigits}${digits}`, `${ccDigits}${digits}`);
+  return [...new Set(list)];
+};
+
+const isIndiaAccount = (u) =>
+  String(u?.location?.country || "India").toLowerCase() === "india";
+
+// countryCode aaya ho (naya web) to us region ke accounts hi; na aaye (purana app) to sab.
+// Isse US ka 10 ank ka number kisi Indian account se galti se match nahi hota.
+const findResetAccounts = async (phoneNumber, countryCode) => {
+  const candidates = resetPhoneCandidates(phoneNumber, countryCode);
+  if (!candidates.length) return [];
+
+  const users = await User.find({
+    phoneNumber: { $in: candidates },
+    accountStatus: { $ne: "merged" },
+  })
+    .sort({ createdAt: 1 })
+    .exec();
+
+  const ccDigits = String(countryCode || "").replace(/\D/g, "");
+  if (!ccDigits) return users;
+
+  const wantIndia = ccDigits === "91";
+  return users.filter((u) => isIndiaAccount(u) === wantIndia);
+};
+
+const RESET_ACCOUNT_LABEL = {
+  user: "Personal",
+  business: "Business",
+  sadhu: "Sadhu",
+  tirth: "Tirth",
+};
+
+const resetAccountName = (u) => {
+  switch (u.accountType) {
+    case "business":
+      return u.businessName || "Business account";
+    case "sadhu":
+      return u.sadhuName || "Sadhu account";
+    case "tirth":
+      return u.tirthName || "Tirth account";
+    default:
+      return (
+        u.fullName ||
+        [u.firstName, u.lastName].filter(Boolean).join(" ") ||
+        "Personal account"
+      );
+  }
+};
+
+const maskEmail = (email) => {
+  if (!email || !String(email).includes("@")) return "";
+  const [name, domain] = String(email).split("@");
+  return `${name.slice(0, 2)}${"*".repeat(Math.max(name.length - 2, 2))}@${domain}`;
+};
+
+// Frontend ko sirf itna — password/OTP/token kuch nahi
+const toResetAccount = (u) => {
+  const type = u.accountType || "user";
+  return {
+    id: String(u._id),
+    name: resetAccountName(u),
+    accountType: type,
+    accountLabel: RESET_ACCOUNT_LABEL[type] || type,
+    emailHint: maskEmail(u.email),
+    profilePicture: u.profilePicture
+      ? convertS3UrlToCDN(u.profilePicture)
+      : null,
+  };
+};
+
 // Request password reset via mobile number
 const requestPasswordResetMobile = asyncHandler(async (req, res) => {
-  let { phoneNumber } = req.body;
+  const { phoneNumber, countryCode } = req.body;
 
   if (!phoneNumber) {
     return errorResponse(res, "Mobile number is required", 400);
   }
-  // Clean number (remove spaces, +, - etc.)
-  phoneNumber = phoneNumber.replace(/\D/g, "");
 
-  // Ensure last 10 digits
-  const last10Digits = phoneNumber.slice(-10);
+  const accounts = await findResetAccounts(phoneNumber, countryCode);
 
-  // EXACT match pehle. International numbers har jagah 10 ank ke nahi hote —
-  // Australia ka "412345678" 9 ank ka hai, aur kai desh ke 11+ ke. Sirf
-  // last-10 par dhoondhne se lambe number kat jate hain aur user "registered
-  // hi nahi hai" sun leta hai, jabki uska account maujood hai.
-  const user = await User.findOne({
-    $or: [
-      { phoneNumber },
-      { phoneNumber: last10Digits },
-      { phoneNumber: `+91${last10Digits}` },
-    ],
-  });
-
-  if (!user) {
+  if (!accounts.length) {
     return errorResponse(res, "This mobile number is not registered", 404);
   }
 
-  if (!user.isPhoneVerified && !user.isEmailVerified) {
-    return errorResponse(
-      res,
-      "Please verify your mobile number before resetting your password",
-      403,
-    );
-  }
-  // Generate 6-digit OTP
-  const resetCode = crypto.randomInt(100000, 1000000).toString();
-  const codeExpiry = new Date();
-  codeExpiry.setMinutes(codeExpiry.getMinutes() + 30);
+  // NOTE: pehle yahan "please verify your mobile number" (403) tha jo
+  // web par "verification" screen par bhejta tha — wo screen hai hi nahi.
+  // Waise bhi OTP isi number par ja raha hai, to OTP sahi daalna hi
+  // number ka verification hai (reset ke baad isPhoneVerified = true).
 
-  user.resetPasswordCode = {
-    code: resetCode,
-    expiresAt: codeExpiry,
-  };
-  await user.save();
+  const resetCode = generateVerificationCode();
+  const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MIN * 60 * 1000);
 
-  // KIS RAASTE SE BHEJNA HAI, YEH ACCOUNT KHUD BATATA HAI.
-  //
-  // Registration me country frontend se aati hai, par yahan user logged out
-  // hai — uske paas batane ko kuch nahi. Isliye country DB se padhi jati hai,
-  // wahi jo usne registration ke waqt chuni thi. Frontend par bharosa karna
-  // yahan chalta bhi nahi aur zaruri bhi nahi.
-  //
-  // Purane accounts par location.country nahi hota; unke liye India maan lena
-  // wahi purana behaviour hai, isliye kuch toota nahi.
-  const country = user.location?.country || "India";
+  // OTP number ka hai, kisi ek account ka nahi — isliye sab accounts par same.
+  // updateMany pre-save hook nahi chalata, password ko haath nahi lagta.
+  await User.updateMany(
+    { _id: { $in: accounts.map((u) => u._id) } },
+    {
+      $set: { resetPasswordCode: { code: resetCode, expiresAt, attempts: 0 } },
+    },
+  );
+
+  // Bhejne ke liye personal account (warna pehla) — country aur number wahi se
+  const primary =
+    accounts.find((u) => (u.accountType || "user") === "user") || accounts[0];
+
+  // KIS RAASTE SE BHEJNA HAI, YEH ACCOUNT KHUD BATATA HAI (registration wali country).
+  // Purane accounts par location.country nahi hota; unke liye India.
+  const country = primary.location?.country || "India";
   const isIndiaUser = String(country).toLowerCase() === "india";
 
-  // Number WAHI bhejo jo account par darj hai.
-  //
-  // Pehle yahan `+91${last10Digits}` tha — India ke liye theek, par Australia
-  // ke "412345678" ko wo "+91412345678" bana deta tha, yaani OTP kisi ajnabi
-  // Indian number par chala jata aur asli user intezaar karta reh jata.
-  const targetNumber = user.phoneNumber;
+  // Number WAHI jo account par darj hai (+91 khud se nahi jodna)
+  const targetNumber = primary.phoneNumber;
+  const firstName = primary.firstName || "User";
 
   try {
     if (isIndiaUser) {
       console.log(`[reset] Sending SMS to India: ${targetNumber}`);
-      await sendVerificationSms(
-        targetNumber,
-        resetCode,
-        user.firstName || "User",
-      );
+      await sendVerificationSms(targetNumber, resetCode, firstName);
     } else {
       console.log(`[reset] Sending WhatsApp to ${country}: ${targetNumber}`);
       const whatsappResult = await sendVerificationWhatsApp(
         targetNumber,
         resetCode,
-        user.firstName || "User",
+        firstName,
         country, // ✅ sahi formatting ke liye country
       );
       if (!(whatsappResult.statusCode === 0 || whatsappResult.success)) {
@@ -1380,11 +1492,13 @@ const requestPasswordResetMobile = asyncHandler(async (req, res) => {
     return errorResponse(res, "Failed to send password reset OTP", 500);
   }
 
-  // `channel` frontend ko bhej rahe hain taaki wo sach bata sake — "check your
-  // WhatsApp" jab WhatsApp par gaya ho. User ko sahi jagah dekhna chahiye.
   return successResponse(
     res,
-    { channel: isIndiaUser ? "sms" : "whatsapp", country },
+    {
+      channel: isIndiaUser ? "sms" : "whatsapp",
+      country,
+      accountCount: accounts.length,
+    },
     isIndiaUser
       ? "Password reset OTP has been sent to your mobile number"
       : "Password reset OTP has been sent on WhatsApp",
@@ -1440,37 +1554,21 @@ const requestPasswordReset = asyncHandler(async (req, res) => {
   );
 });
 
-// Verify reset code and reset password via mobile number
+// Verify reset code (step 2) and reset password (step 3) via mobile number
 const verifyResetPassword = asyncHandler(async (req, res) => {
-  let { phoneNumber, code, newPassword } = req.body;
+  const { phoneNumber, countryCode, code, accountId, newPassword } = req.body;
 
-  if (!phoneNumber || !code || !newPassword) {
-    return errorResponse(
-      res,
-      "Mobile number, reset code, and new password are required",
-      400,
-    );
+  if (!phoneNumber || !code) {
+    return errorResponse(res, "Mobile number and reset code are required", 400);
   }
 
-  // ✅ Clean number (remove spaces, +, - etc.)
-  phoneNumber = phoneNumber.replace(/\D/g, "");
-
-  // ✅ Ensure last 10 digits
-  const last10Digits = phoneNumber.slice(-10);
-
-  // ✅ Try finding with both formats
-  const user = await User.findOne({
-    $or: [
-      { phoneNumber: last10Digits }, // stored without +91
-      { phoneNumber: `+91${last10Digits}` }, // stored with +91
-    ],
-  });
-
-  if (!user) {
+  const accounts = await findResetAccounts(phoneNumber, countryCode);
+  if (!accounts.length) {
     return errorResponse(res, "User not found", 404);
   }
 
-  if (!user.resetPasswordCode || !user.resetPasswordCode.code) {
+  const withCode = accounts.filter((u) => u.resetPasswordCode?.code);
+  if (!withCode.length) {
     return errorResponse(
       res,
       "Reset code not found. Please request a new one.",
@@ -1478,7 +1576,11 @@ const verifyResetPassword = asyncHandler(async (req, res) => {
     );
   }
 
-  if (new Date() > user.resetPasswordCode.expiresAt) {
+  const now = new Date();
+  const live = withCode.filter(
+    (u) => u.resetPasswordCode.expiresAt && u.resetPasswordCode.expiresAt > now,
+  );
+  if (!live.length) {
     return errorResponse(
       res,
       "Reset code has expired. Please request a new one.",
@@ -1486,16 +1588,86 @@ const verifyResetPassword = asyncHandler(async (req, res) => {
     );
   }
 
-  if (user.resetPasswordCode.code !== code) {
+  const liveIds = live.map((u) => u._id);
+  const clearCodes = () =>
+    User.updateMany(
+      { _id: { $in: liveIds } },
+      { $unset: { resetPasswordCode: 1 } },
+    );
+
+  // 6 ank ka OTP — bina limit ke koi bhi guess kar sakta tha
+  const attempts = Math.max(
+    ...live.map((u) => Number(u.resetPasswordCode.attempts) || 0),
+  );
+  if (attempts >= RESET_MAX_ATTEMPTS) {
+    await clearCodes();
+    return errorResponse(
+      res,
+      "Too many wrong attempts. Please request a new code.",
+      429,
+    );
+  }
+
+  const enteredCode = String(code).trim();
+  const matched = live.filter((u) => u.resetPasswordCode.code === enteredCode);
+
+  if (!matched.length) {
+    await User.updateMany(
+      { _id: { $in: liveIds } },
+      { $inc: { "resetPasswordCode.attempts": 1 } },
+    );
     return errorResponse(res, "Invalid reset code", 400);
   }
 
-  // ✅ Update password and clear reset code
-  user.password = newPassword;
-  user.resetPasswordCode = undefined;
-  await user.save();
+  // ── Step 2: sirf code aaya — accounts ki list do, code abhi consume nahi ──
+  if (!newPassword) {
+    return successResponse(
+      res,
+      { accounts: matched.map(toResetAccount) },
+      matched.length > 1
+        ? "Code verified. Choose the account to reset."
+        : "Code verified.",
+    );
+  }
 
-  return successResponse(res, {}, "Password has been reset successfully", 200);
+  // ── Step 3: password set karo ──
+  let target;
+  if (accountId) {
+    target = matched.find((u) => String(u._id) === String(accountId));
+    if (!target) {
+      return errorResponse(
+        res,
+        "Selected account is not linked to this mobile number",
+        400,
+      );
+    }
+  } else {
+    // Purana app (sirf phone + code + newPassword): personal account, warna pehla
+    target =
+      matched.find((u) => (u.accountType || "user") === "user") || matched[0];
+  }
+
+  if (String(newPassword).length < 4) {
+    return errorResponse(res, "Password must be at least 4 characters", 400);
+  }
+
+  target.password = newPassword; // pre-save hook hash karega
+  target.resetPasswordCode = undefined;
+  target.isPhoneVerified = true; // OTP isi number par aaya tha
+  await target.save();
+
+  // OTP ek hi baar chale — baaki accounts se bhi hatao
+  await clearCodes();
+
+  return successResponse(
+    res,
+    {
+      accountId: String(target._id),
+      accountType: target.accountType || "user",
+    },
+    "Password has been reset successfully",
+    200,
+  );
 });
 
 // Verify reset code and reset password
@@ -1753,9 +1925,12 @@ const getAllUsers = asyncHandler(async (req, res) => {
     ];
   }
 
-  if (country) query["location.country"] = new RegExp(escapeRegex(String(country)), "i");
-  if (state) query["location.state"] = new RegExp(escapeRegex(String(state)), "i");
-  if (district) query["location.district"] = new RegExp(escapeRegex(String(district)), "i");
+  if (country)
+    query["location.country"] = new RegExp(escapeRegex(String(country)), "i");
+  if (state)
+    query["location.state"] = new RegExp(escapeRegex(String(state)), "i");
+  if (district)
+    query["location.district"] = new RegExp(escapeRegex(String(district)), "i");
   if (city) query["location.city"] = new RegExp(escapeRegex(String(city)), "i");
 
   if (gender) query.gender = gender;
@@ -2133,7 +2308,8 @@ const getUserActivityByType = asyncHandler(async (req, res) => {
 
   const user = await User.findById(id).populate({
     path: `activity.${type}.postId`,
-    select: "caption media createdAt user likes comments postType type sanghId postLocation",
+    select:
+      "caption media createdAt user likes comments postType type sanghId postLocation",
     populate: [
       {
         path: "user",
@@ -2413,6 +2589,13 @@ const updateUserById = asyncHandler(async (req, res) => {
     return res.status(404).json({ error: "User not found" });
   }
 
+  // 2.2.5 name change: the app shows "firstName lastName" in many places, but
+  // the store app sends only fullName. Save all three so the new name shows
+  // in comments, likes, chat, stories and search, not only on the profile.
+  if (isPersonAccount(user.accountType)) {
+    syncPersonNameFields(updates, user);
+  }
+
   // ====================================================
   // ✅ NEW (2.2.0, item 38): username — validated, unique, and the user may
   // change it only once after it is set.
@@ -2450,7 +2633,9 @@ const updateUserById = asyncHandler(async (req, res) => {
 
   // ✅ NEW (2.2.0, item 35): job role
   if (Object.prototype.hasOwnProperty.call(updates, "jobRole")) {
-    updates.jobRole = String(updates.jobRole ?? "").trim().slice(0, 60);
+    updates.jobRole = String(updates.jobRole ?? "")
+      .trim()
+      .slice(0, 60);
   }
   if (Object.prototype.hasOwnProperty.call(updates, "businessName")) {
     updates.businessName = String(updates.businessName ?? "").trim();
@@ -2519,7 +2704,9 @@ const updateUserById = asyncHandler(async (req, res) => {
       keys.length > 0 && keys.every((k) => k === "city" || k === "state");
     const merged = onlyCityState
       ? {
-          ...(user.location?.toObject ? user.location.toObject() : user.location || {}),
+          ...(user.location?.toObject
+            ? user.location.toObject()
+            : user.location || {}),
           ...incoming,
         }
       : incoming;
@@ -2615,7 +2802,9 @@ const updatePrivacy = asyncHandler(async (req, res) => {
     id,
     { privacy },
     { new: true },
-  ).select("-password -__v -token -resetPasswordCode -verificationCode -fcmTokens");
+  ).select(
+    "-password -__v -token -resetPasswordCode -verificationCode -fcmTokens",
+  );
 
   if (!user) {
     return res.status(404).json({ error: "User not found" });
@@ -2745,7 +2934,9 @@ const searchUsers = asyncHandler(async (req, res) => {
         { email: { $regex: escapeRegex(String(query)), $options: "i" } },
       ],
     })
-      .select("_id firstName lastName phoneNumber email roles profilePicture username jainAadharStatus")
+      .select(
+        "_id firstName lastName phoneNumber email roles profilePicture username jainAadharStatus",
+      )
       .limit(10);
 
     // Format user data for frontend

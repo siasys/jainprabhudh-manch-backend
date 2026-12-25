@@ -21,7 +21,7 @@ require("../../model/SanghModels/hierarchicalSanghModel");
 const { applySignals, WEIGHTS: SIGNAL } = require("../../utils/interest");
 const { getCatalog, getDeactivatedCreators } = require("./catalog");
 const { buildUserContext, scorePost } = require("./score");
-const { buildPage } = require("./mix");
+const { buildPage, diversify } = require("./mix");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MINIS_HIDE_DAYS = 30;
@@ -187,16 +187,31 @@ const recommend = async ({
         .slice(0, 2);
   const pinnedIds = new Set(pinned.map((c) => c.post.id));
 
-  const page = buildPage({
-    scored: unseen.filter((c) => !pinnedIds.has(c.post.id)),
-    fallback,
-    pinned,
-    limit: pageSize,
-    ctx,
-    userId: uid,
-    now,
-    random,
-  });
+  // 2.2.9 (user decision, 25 Dec): Home shows the newest new posts first.
+  // Posts the user already saw come only after every new post.
+  const homePage = () => {
+    const rest = unseen
+      .filter((c) => !pinnedIds.has(c.post.id))
+      .sort((a, b) => b.post.createdAt - a.post.createdAt);
+    // strict newest first (the variety rules would move older posts up)
+    let out = [...pinned, ...rest].slice(0, pageSize);
+    if (out.length < pageSize) {
+      out = out.concat(diversify(fallback, [], pageSize - out.length));
+    }
+    return out;
+  };
+  const page = isMinis
+    ? buildPage({
+        scored: unseen.filter((c) => !pinnedIds.has(c.post.id)),
+        fallback,
+        pinned,
+        limit: pageSize,
+        ctx,
+        userId: uid,
+        now,
+        random,
+      })
+    : homePage();
 
   // Boost slots: one after every 4 posts; each boost once per session (the app
   // sends the ids it already has).

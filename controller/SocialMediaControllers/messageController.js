@@ -445,10 +445,12 @@ exports.clearAllMessagesBetweenUsers = async (req, res) => {
 };
 
 // PATCH /messages/block-unblock
+// 2.2.5: goes through utils/blockSync, so a block from chat also lands in the
+// Block collection (Settings > Blocked users, feed and search filters).
 exports.blockUnblockUser = async (req, res) => {
   try {
     const userId = req.user._id; // logged in user
-    const { targetUserId, action } = req.body;
+    const { targetUserId, action } = req.body || {};
 
     if (!targetUserId || !["block", "unblock"].includes(action)) {
       return res.status(400).json({
@@ -456,43 +458,12 @@ exports.blockUnblockUser = async (req, res) => {
       });
     }
 
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ message: "User not found" });
-
-    // Block logic
-    if (action === "block") {
-      // Add targetUserId to blockedUsers
-      if (!user.blockedUsers.includes(targetUserId)) {
-        user.blockedUsers.push(targetUserId);
-        await user.save();
-      }
-
-      // Update message flags
-      await Message.updateMany(
-        { sender: userId, receiver: targetUserId },
-        { $set: { isBlockedBySender: true } },
-      );
-      await Message.updateMany(
-        { sender: targetUserId, receiver: userId },
-        { $set: { isBlockedByReceiver: true } },
-      );
-    } else if (action === "unblock") {
-      // Remove targetUserId from blockedUsers
-      user.blockedUsers = user.blockedUsers.filter(
-        (id) => id.toString() !== targetUserId.toString(),
-      );
-      await user.save();
-
-      // Reset flags
-      await Message.updateMany(
-        { sender: userId, receiver: targetUserId },
-        { $set: { isBlockedBySender: false } },
-      );
-      await Message.updateMany(
-        { sender: targetUserId, receiver: userId },
-        { $set: { isBlockedByReceiver: false } },
-      );
-    }
+    const { applyBlock, removeBlock } = require("../../utils/blockSync");
+    const result =
+      action === "block"
+        ? await applyBlock(userId, targetUserId)
+        : await removeBlock(userId, targetUserId);
+    if (!result.ok) return res.status(result.status).json({ message: result.message });
 
     return res.status(200).json({ message: `${action} successful.` });
   } catch (error) {

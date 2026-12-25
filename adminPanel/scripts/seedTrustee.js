@@ -13,7 +13,7 @@ const AdminUser = require("../model/adminUserModel");
 const TRUSTEE = {
   name: "Prabudh Manch Trustee",
   email: "trustee@jaintva.com",
-  password: "Trustee@123", // ⚠️ login karke turant change karna
+  password: process.env.SEED_TRUSTEE_PASSWORD, // ⚠️ login karke turant change karna
   designation: "Trustee",
   role: "trustee",
 };

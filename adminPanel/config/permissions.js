@@ -77,6 +77,15 @@ const PERMISSIONS = {
     },
   },
 
+  // NEW (25 Dec 2026): Employment consultant call refunds (money goes back to the user's card / UPI)
+  refund: {
+    label: "Employment Call Refunds",
+    keys: {
+      "refund.view": "View call refund requests",
+      "refund.review": "Approve / reject call refunds",
+    },
+  },
+
   // User management is Trustee/CEO only — intentionally not a permission,
   // so it can never be granted to a member.
 user: {
@@ -182,6 +191,12 @@ const PRESETS = [
     label: "Shravak Verifier",
     description: "Reviews and approves Shravak Card applications",
     permissions: ["shravak.view", "shravak.review"],
+  },
+  {
+    key: "refund_desk",
+    label: "Refund Desk",
+    description: "Reviews Employment call refund requests",
+    permissions: ["refund.view", "refund.review"],
   },
   {
     key: "tirth_verifier",
