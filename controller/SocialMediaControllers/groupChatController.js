@@ -1207,13 +1207,19 @@ exports.updateGroupDetails = async (req, res) => {
       return res.status(404).json({ message: "Group not found" });
     }
 
-    // Check if user is an admin
-    if (!group.admins.includes(userId)) {
+    // 2.2.9: in a Gotra group every member can edit the group info, but
+    // the name always stays the gotra name.
+    const isMember = (group.groupMembers || []).some(
+      (m) => m.user && m.user.toString() === userId.toString(),
+    );
+    const canEdit =
+      group.admins.includes(userId) || (group.isGotraGroup && isMember);
+    if (!canEdit) {
       return errorResponse(res, "Only admins can update group details", 403);
     }
 
-    // ✅ Group Name Update
-    if (groupName) {
+    // ✅ Group Name Update (never for a Gotra group)
+    if (groupName && !group.isGotraGroup) {
       group.groupName = groupName;
     }
 
@@ -1462,8 +1468,14 @@ exports.updateGroupIcon = async (req, res) => {
       return errorResponse(res, "Group not found", 404);
     }
 
-    // Check if user is admin
-    if (!group.admins.includes(userId)) {
+    // 2.2.9: any member of a Gotra group can change its photo
+    const isIconMember = (group.groupMembers || []).some(
+      (m) => m.user && m.user.toString() === userId.toString(),
+    );
+    if (
+      !group.admins.includes(userId) &&
+      !(group.isGotraGroup && isIconMember)
+    ) {
       return errorResponse(res, "Only admins can update group icon", 403);
     }
 
@@ -1601,6 +1613,11 @@ exports.updateGroupName = async (req, res) => {
     const group = await GroupChat.findById(groupId);
     if (!group) {
       return errorResponse(res, "Group not found", 404);
+    }
+
+    // 2.2.9: a Gotra group keeps its gotra name
+    if (group.isGotraGroup) {
+      return errorResponse(res, "A Gotra group name cannot be changed", 403);
     }
 
     // Check if user is admin

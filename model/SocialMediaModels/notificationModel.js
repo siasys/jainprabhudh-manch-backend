@@ -55,6 +55,8 @@ const notificationSchema = new mongoose.Schema(
         // NEW: Employment consultant — booking aur incoming video call
         "consultant_booking",
         "consultant_call",
+        // NEW (25 Dec): employer changed your application (shortlisted / hired / rejected)
+        "job_application_status",
       ],
       required: true,
     },
@@ -191,6 +193,7 @@ notificationSchema.post("save", async function (doc) {
       // NEW: consultant
       consultant_booking: "booked a consultation with you",
       consultant_call: "is calling you",
+      job_application_status: "updated your job application",
     };
     const body =
       doc.message ||
@@ -199,6 +202,7 @@ notificationSchema.post("save", async function (doc) {
     const webLinks = {
       consultant_call: "/employment?view=consultants",
       consultant_booking: "/employment?view=consultants&tab=sessions",
+      job_application_status: "/employment?view=activity",
     };
     const webLink = webLinks[doc.type] || "/notifications";
     const isCall = doc.type === "consultant_call";

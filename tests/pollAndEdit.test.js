@@ -77,40 +77,38 @@ async function vote(doc, userId, optionIndex) {
   return res;
 }
 
-test("single choice: vote once, re-tap keeps it, change any time", async () => {
+test("single choice (2.2.9): the first vote is final", async () => {
   const doc = pollDoc();
   const me = id();
   let r = await vote(doc, me, 0);
   assert.equal(r.code, 200); assert.equal(r.body.action, "voted");
   assert.deepEqual(r.body.pollVotes[0], [me.toString()]);
 
+  // another option: refused quietly, vote stays on A
   r = await vote(doc, me, 2);
-  assert.equal(r.body.action, "changed");
-  assert.deepEqual(r.body.pollVotes[0], []);
-  assert.deepEqual(r.body.pollVotes[2], [me.toString()]);
+  assert.equal(r.body.action, "unchanged");
+  assert.deepEqual(r.body.pollVotes[0], [me.toString()]);
+  assert.deepEqual(r.body.pollVotes[2], []);
   assert.equal(r.body.totalVotes, 1);
 
-  r = await vote(doc, me, 2);
+  // same option again: nothing changes
+  r = await vote(doc, me, 0);
   assert.equal(r.body.action, "unchanged");
   assert.equal(r.body.totalVotes, 1);
   assert.equal(doc.votedUsers.length, 1);
-
-  r = await vote(doc, me, 1);
-  assert.equal(r.body.action, "changed");
-  assert.deepEqual(r.body.pollVotes[1], [me.toString()]);
-  assert.equal(r.body.totalVotes, 1);
 });
 
-test("multi choice: add and remove options independently", async () => {
+test("multi choice (2.2.9): picked options stay picked, new ones can be added", async () => {
   const doc = pollDoc({ multi: true });
   const me = id();
   await vote(doc, me, 0);
   let r = await vote(doc, me, 1);
   assert.equal(r.body.totalVotes, 2);
   r = await vote(doc, me, 0);
-  assert.equal(r.body.action, "unvoted");
+  assert.equal(r.body.action, "unchanged");
+  assert.deepEqual(r.body.pollVotes[0], [me.toString()]);
   assert.deepEqual(r.body.pollVotes[1], [me.toString()]);
-  assert.deepEqual(r.body.pollVotes[0], []);
+  assert.equal(r.body.totalVotes, 2);
 });
 
 test("Sangh poll: each member has their own vote", async () => {

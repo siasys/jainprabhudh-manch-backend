@@ -8,7 +8,7 @@ const {
 } = require("../../model/Rojgar Modal/ConsultantModel");
 const {
   paymentRequired,
-  refundPayment,
+  returnPayment, // UPDATED (25 Dec): refund request ya auto refund
 } = require("../../utils/consultantPayments");
 const router = express.Router();
 router.use((req, res, next) =>
@@ -230,15 +230,20 @@ router.post(
           .json({ message: "Please complete the extension payment first" });
     }
     // time nahi badha to extension ka paisa wapas
+    // UPDATED (25 Dec): naya app = user Employment > Refunds se refund maangta hai
     const refuse = async (status, message) => {
+      let back = null;
       if (payment)
-        await refundPayment(payment._id, "Extension was not applied").catch(
-          () => {},
-        );
+        back = await returnPayment(
+          payment._id,
+          "Extension was not applied",
+        ).catch(() => null);
+      const byRequest = back?.status === "not_connected";
       return res.status(status).json({
         message: payment
-          ? `${message}. Your payment will be refunded.`
+          ? `${message}. ${byRequest ? "You can ask for a refund in Employment > Refunds." : "Your payment will be refunded."}`
           : message,
+        ...(payment ? { refundByRequest: byRequest } : {}),
       });
     };
     const room = await Call.findOne({

@@ -1,35 +1,20 @@
-const Block = require('../../model/Block User/Block');
-const User = require('../../model/UserRegistrationModels/userModel'); // apna user model import karo
+// 2.2.5 (blocking): block / unblock now go through utils/blockSync so the
+// Block collection and User.blockedUsers (chat) never disagree. Request and
+// response shapes are the same as before, so older app builds keep working.
+const { applyBlock, removeBlock, isBlockedByMe, listBlocked } = require("../../utils/blockSync");
 
 // Block a user
 exports.blockUser = async (req, res) => {
   try {
-    const { blockedUserId } = req.body;
-    const blockerUserId = req.user._id;
+    const { blockedUserId } = req.body || {};
+    const result = await applyBlock(req.user._id, blockedUserId);
+    if (!result.ok) return res.status(result.status).json({ message: result.message });
 
-    // Check if already blocked
-    const existing = await Block.findOne({
-      blocker: blockerUserId,
-      blocked: blockedUserId,
-    });
-
-    if (existing) {
-      return res.status(400).json({ message: "User already blocked" });
+    if (result.already) {
+      // same reply as before; the chat list is synced above anyway
+      return res.status(400).json({ message: "User already blocked", alreadyBlocked: true });
     }
-
-    // 1. Block collection me save karo
-    const block = new Block({
-      blocker: blockerUserId,
-      blocked: blockedUserId,
-    });
-    await block.save();
-
-    // 2. User document me blockedUsers array update karo
-    await User.findByIdAndUpdate(blockerUserId, {
-      $addToSet: { blockedUsers: blockedUserId },
-    });
-
-    res.status(201).json({ message: "User blocked successfully", block });
+    res.status(201).json({ message: "User blocked successfully", block: result.block });
   } catch (error) {
     console.error("Block error:", error);
     res.status(500).json({ message: "Something went wrong" });
@@ -40,23 +25,9 @@ exports.blockUser = async (req, res) => {
 exports.unblockUser = async (req, res) => {
   try {
     const { blockedUserId } = req.params;
-    const blockerUserId = req.user._id;
-
-    // 1. Block collection se delete karo
-    const deleted = await Block.findOneAndDelete({
-      blocker: blockerUserId,
-      blocked: blockedUserId,
-    });
-
-    if (!deleted) {
-      return res.status(404).json({ message: "Block not found" });
-    }
-
-    // 2. User document se remove karo
-    await User.findByIdAndUpdate(blockerUserId, {
-      $pull: { blockedUsers: blockedUserId },
-    });
-
+    const result = await removeBlock(req.user._id, blockedUserId);
+    if (!result.ok) return res.status(result.status).json({ message: result.message });
+    if (!result.found) return res.status(404).json({ message: "Block not found" });
     res.status(200).json({ message: "User unblocked successfully" });
   } catch (error) {
     console.error("Unblock error:", error);
@@ -64,17 +35,10 @@ exports.unblockUser = async (req, res) => {
   }
 };
 
-
-// Get blocked users of logged in user
+// Get blocked users of logged in user (blocked from any screen, chat included)
 exports.getBlockedUsers = async (req, res) => {
   try {
-    const blockerUserId = req.user._id;
-
-    const blocks = await Block.find({ blocker: blockerUserId })
-      .populate("blocked", "fullName profilePicture accountType businessName sadhuName tirthName");
-
-    const blockedUsers = blocks.map((b) => b.blocked);
-
+    const blockedUsers = await listBlocked(req.user._id);
     res.status(200).json({ blockedUsers });
   } catch (error) {
     console.error("Get blocked users error:", error);
@@ -84,19 +48,10 @@ exports.getBlockedUsers = async (req, res) => {
 
 exports.isUserBlockedByMe = async (req, res) => {
   try {
-    const { userId } = req.params;
-    const blockerUserId = req.user._id;
-
-    const isBlocked = await Block.findOne({
-      blocker: blockerUserId,
-      blocked: userId,
-    });
-
-    res.status(200).json({
-      isBlocked: !!isBlocked, // true or false
-    });
+    const isBlocked = await isBlockedByMe(req.user._id, req.params.userId);
+    res.status(200).json({ isBlocked });
   } catch (error) {
-    console.error('Check block error:', error);
-    res.status(500).json({ message: 'Something went wrong' });
+    console.error("Check block error:", error);
+    res.status(500).json({ message: "Something went wrong" });
   }
 };

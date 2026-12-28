@@ -25,8 +25,20 @@ const {
   refundIfCallNotStarted,
   sweepStalePayments,
   startSweeper,
+  requestsEnabled, // NEW (25 Dec): refund by request
+  REFUND_WINDOW_DAYS, // NEW
+  REFUND_WAIT_HOURS, // NEW
+  REVIEW_WINDOW_DAYS, // NEW
 } = require("../../utils/consultantPayments");
+// NEW (25 Dec): refund requests — user asks, admin accepts / rejects, refund to original mode
+const refunds = require("../../utils/consultantRefunds");
+const {
+  ConsultantRefundRequest,
+} = require("../../model/Rojgar Modal/ConsultantRefundModel");
 startSweeper(); // atke hue payments ka auto refund (har 10 min)
+// NEW (25 Dec): booked call reminders (1 hour + 10 min before) — every minute
+const reminders = require("../../utils/consultantReminders");
+reminders.startReminderTimer();
 
 // NEW: real-time (socket) — har user apne userId wale room me hota hai (websocket/socket.js).
 // Naya socket nahi banta; socket band ho ya fail ho to API phir bhi chalti hai.
@@ -626,6 +638,13 @@ exports.createBooking = async (req, res) => {
       type: "consultant_booking",
       message: `${userName || "Someone"} booked a ${pkg.minutes} min call with you on ${dateKey} at ${time}.`,
     });
+    // NEW: the user also gets "your call is booked" (Notifications screen + phone pop-up)
+    notify({
+      senderId: c.user,
+      receiverId: req.userId,
+      type: "consultant_booking",
+      message: reminders.bookedText(booking),
+    });
 
     emitTo(c.user, "consultant:booking-update", {
       bookingId: String(booking._id),
@@ -1163,40 +1182,53 @@ const orderView = (doc, order, extra = {}) => ({
   ...extra,
 });
 
-// POST /consultants/:id/pay/order  body: { packageId, bookingId }
+// Call ka price server par (amount kabhi app se nahi aata)
+// { error: [status, message] } ya { c, booking, pkg, price, minutes, platformFee, amount }
+const callQuote = async (req) => {
+  const c = await findActiveConsultant(req.params.id);
+  if (!c) return { error: [404, "Consultant not found."] };
+  if (same(c.user, req.userId))
+    return { error: [400, "You cannot call yourself."] };
+  // Booking ka "Join" — booking wala time + price
+  let booking = null;
+  if (isId(req.body?.bookingId)) {
+    booking = await ConsultantBooking.findOne({
+      _id: req.body.bookingId,
+      user: req.userId,
+      consultant: c._id,
+      status: "confirmed",
+    }).lean();
+    if (!booking) return { error: [404, "Booking not found."] };
+  }
+  const pkg = CALL_PACKAGES.find(
+    (p) => p.id === (booking?.packageId || req.body?.packageId),
+  );
+  if (!pkg) return { error: [400, "Choose a valid package."] };
+  if (!booking && !offers(c, pkg))
+    return { error: [400, "This consultant does not offer this call time."] };
+  const price = booking?.price > 0 ? booking.price : callPriceOf(c, pkg);
+  const minutes = booking?.minutes || pkg.minutes;
+  if (!(price > 0)) return { error: [400, "This call has no price."] };
+  // UPDATED: customer sirf price deta hai, 25% usi me se (consultant ko price - 25%)
+  return {
+    c,
+    booking,
+    pkg,
+    price,
+    minutes,
+    platformFee: feeOf(price),
+    amount: price,
+  };
+};
+
+// POST /consultants/:id/pay/order  body: { packageId, bookingId, refundByRequest }
 exports.createCallOrder = async (req, res) => {
   try {
     if (!razorpay.isConfigured()) return notReady(res);
-    const c = await findActiveConsultant(req.params.id);
-    if (!c) return fail(res, 404, "Consultant not found.");
-    if (same(c.user, req.userId))
-      return fail(res, 400, "You cannot call yourself.");
+    const q = await callQuote(req);
+    if (q.error) return fail(res, ...q.error);
+    const { c, booking, pkg, price, minutes, platformFee, amount } = q;
     sweepStalePayments({ user: req.userId }).catch(() => {});
-
-    // Booking ka "Join" — booking wala time + price
-    let booking = null;
-    if (isId(req.body?.bookingId)) {
-      booking = await ConsultantBooking.findOne({
-        _id: req.body.bookingId,
-        user: req.userId,
-        consultant: c._id,
-        status: "confirmed",
-      }).lean();
-      if (!booking) return fail(res, 404, "Booking not found.");
-    }
-    const pkg = CALL_PACKAGES.find(
-      (p) => p.id === (booking?.packageId || req.body?.packageId),
-    );
-    if (!pkg) return fail(res, 400, "Choose a valid package.");
-    if (!booking && !offers(c, pkg))
-      return fail(res, 400, "This consultant does not offer this call time.");
-
-    const price = booking?.price > 0 ? booking.price : callPriceOf(c, pkg);
-    const minutes = booking?.minutes || pkg.minutes;
-    if (!(price > 0)) return fail(res, 400, "This call has no price.");
-    // UPDATED: customer sirf price deta hai, 25% usi me se (consultant ko price - 25%)
-    const platformFee = feeOf(price);
-    const amount = price;
 
     const order = await razorpay.createOrder({
       amount: Math.round(amount * 100),
@@ -1222,6 +1254,7 @@ exports.createCallOrder = async (req, res) => {
       amount,
       consultantShare: shareOf(price), // NEW
       orderId: order.id,
+      refundByRequest: req.body?.refundByRequest === true, // NEW: naya app refund card dikhata hai
     });
     res.status(201).json({
       success: true,
@@ -1235,47 +1268,59 @@ exports.createCallOrder = async (req, res) => {
   }
 };
 
-// POST /consultants/pay/extension-order  body: { room, minutes }
+// Extension ka price server par
+const extensionQuote = async (req) => {
+  const roomId = String(req.body?.room || "");
+  const minutes = Number(req.body?.minutes);
+  if (!isId(roomId)) return { error: [400, "Invalid call."] };
+  if (!EXTENSION_OPTIONS.includes(minutes))
+    return { error: [400, "Choose a valid extension time."] };
+  const room = await ConsultantCall.findOne({
+    _id: roomId,
+    host: String(req.userId),
+    endedAt: null,
+    startedAt: { $ne: null },
+    expiresAt: { $gt: new Date() },
+  }).lean();
+  if (!room) return { error: [409, "This call is not live."] };
+  if (Date.now() >= +room.startedAt + room.minutes * 60000)
+    return { error: [409, "Call time is over."] };
+  if ((room.extendedMinutes || 0) + minutes > MAX_EXTENSION)
+    return {
+      error: [
+        409,
+        `You can extend up to ${MAX_EXTENSION - (room.extendedMinutes || 0)} more minutes.`,
+      ],
+    };
+  const base = await ConsultantPayment.findOne({
+    room: roomId,
+    user: req.userId,
+    kind: "call",
+    status: "used",
+  }).lean();
+  if (!base)
+    return { error: [409, "The payment for this call was not found."] };
+  const perMinute = (base.price || 0) / Math.max(1, base.minutes || 1);
+  const price = Math.max(1, Math.round(perMinute * minutes));
+  // UPDATED: 25% price ke andar se
+  return {
+    roomId,
+    minutes,
+    base,
+    price,
+    platformFee: feeOf(price),
+    amount: price,
+  };
+};
+
+// POST /consultants/pay/extension-order  body: { room, minutes, refundByRequest }
 // Sirf customer (room host), live call me. Rate = call ka per-minute price.
 exports.createExtensionOrder = async (req, res) => {
   try {
     if (!razorpay.isConfigured()) return notReady(res);
-    const roomId = String(req.body?.room || "");
-    const minutes = Number(req.body?.minutes);
-    if (!isId(roomId)) return fail(res, 400, "Invalid call.");
-    if (!EXTENSION_OPTIONS.includes(minutes))
-      return fail(res, 400, "Choose a valid extension time.");
-
-    const room = await ConsultantCall.findOne({
-      _id: roomId,
-      host: String(req.userId),
-      endedAt: null,
-      startedAt: { $ne: null },
-      expiresAt: { $gt: new Date() },
-    }).lean();
-    if (!room) return fail(res, 409, "This call is not live.");
-    if (Date.now() >= +room.startedAt + room.minutes * 60000)
-      return fail(res, 409, "Call time is over.");
-    if ((room.extendedMinutes || 0) + minutes > MAX_EXTENSION)
-      return fail(
-        res,
-        409,
-        `You can extend up to ${MAX_EXTENSION - (room.extendedMinutes || 0)} more minutes.`,
-      );
-
-    const base = await ConsultantPayment.findOne({
-      room: roomId,
-      user: req.userId,
-      kind: "call",
-      status: "used",
-    }).lean();
-    if (!base)
-      return fail(res, 409, "The payment for this call was not found.");
-    const perMinute = (base.price || 0) / Math.max(1, base.minutes || 1);
-    const price = Math.max(1, Math.round(perMinute * minutes));
-    // UPDATED: 25% price ke andar se
-    const platformFee = feeOf(price);
-    const amount = price;
+    const q = await extensionQuote(req);
+    if (q.error) return fail(res, ...q.error);
+    const { roomId, minutes, base, price, platformFee, amount } = q;
 
     const order = await razorpay.createOrder({
       amount: Math.round(amount * 100),
@@ -1301,6 +1346,7 @@ exports.createExtensionOrder = async (req, res) => {
       consultantShare: shareOf(price), // NEW
       orderId: order.id,
       room: roomId,
+      refundByRequest: req.body?.refundByRequest === true, // NEW: naya app refund card dikhata hai
     });
     res.status(201).json({
       success: true,
@@ -1383,12 +1429,24 @@ exports.releasePayment = async (req, res) => {
       user: req.userId,
     });
     if (!doc) return fail(res, 404, "Payment not found.");
+    // UPDATED (25 Dec): refundByRequest = user Employment > Refunds se refund maangega
     const reply = (d) =>
       res.status(200).json({
         success: true,
-        data: { status: d.status, amount: d.amount },
+        data: {
+          status: d.status,
+          amount: d.amount,
+          refundByRequest: d.status === "not_connected",
+          ...(d.status === "not_connected" && d.failedAt
+            ? { refundFrom: refunds.refundFrom(d.failedAt) }
+            : {}),
+        },
       });
-    if (["refunding", "refunded", "refund_failed"].includes(doc.status))
+    if (
+      ["refunding", "refunded", "refund_failed", "not_connected"].includes(
+        doc.status,
+      )
+    )
       return reply(doc);
     if (doc.kind !== "call" || !["paid", "used"].includes(doc.status))
       return fail(res, 409, "This payment cannot be refunded.");
@@ -1417,5 +1475,135 @@ exports.releasePayment = async (req, res) => {
     reply(out);
   } catch (error) {
     serverError(res, "Release Payment Error", error);
+  }
+};
+
+// ================= NEW (25 Dec 2026): REFUND REQUESTS (no wallet) =================
+// Call nahi hui -> payment "not_connected" (utils/consultantPayments.js markNotConnected).
+// User refund maangta hai -> admin accept (Razorpay refund, original payment mode) / reject.
+
+// OPTIONAL: refund screen for admins inside the app — see consultantRefundAdminController.js
+let appRefundAdmin = null;
+try {
+  appRefundAdmin = require("./consultantRefundAdminController");
+} catch (e) {
+  if (
+    e.code !== "MODULE_NOT_FOUND" ||
+    !String(e.message).includes("consultantRefundAdminController")
+  )
+    throw e;
+}
+
+// GET /consultants/refunds — my refund requests (status card), calls I can ask for
+exports.getRefunds = async (req, res) => {
+  try {
+    const me = req.userId;
+    if (isId(me)) sweepStalePayments({ user: me }).catch(() => {});
+    // freshest Razorpay state for my refunds on their way (max ~4 s, then answer anyway)
+    if (isId(me)) {
+      let timer;
+      await Promise.race([
+        refunds.refreshUserRefunds(me).catch(() => {}),
+        new Promise((r) => {
+          timer = setTimeout(r, 4000);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+    // OPTIONAL in-app refund admin (own module). Deleting it, or turning it off with
+    // CONSULTANT_REFUND_ADMIN_APP=false, only hides the admin line.
+    const admin = appRefundAdmin
+      ? appRefundAdmin.isRefundAdmin(req.user)
+      : false;
+    const [requests, refundable, reviewable, adminPending] = await Promise.all([
+      ConsultantRefundRequest.find({ user: me })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .lean(),
+      refunds.refundablePayments(me),
+      refunds.reviewablePayments(me),
+      admin
+        ? ConsultantRefundRequest.countDocuments({
+            status: { $in: ["pending", "refund_failed"] },
+          })
+        : 0,
+    ]);
+    res.set("Cache-Control", "no-store");
+    res.status(200).json({
+      success: true,
+      data: {
+        enabled: requestsEnabled(),
+        refundWaitHours: REFUND_WAIT_HOURS(),
+        refundWindowDays: REFUND_WINDOW_DAYS(),
+        reviewWindowDays: REVIEW_WINDOW_DAYS(),
+        isRefundAdmin: admin,
+        adminPending: admin ? adminPending : 0,
+        requests: requests.map(refunds.requestView),
+        // calls that did not connect: full refund can be asked
+        refundable: refundable.map((p) => ({
+          paymentId: String(p._id),
+          amount: p.amount,
+          kind: p.kind,
+          minutes: p.minutes,
+          packageLabel: p.packageLabel || "",
+          consultantName: p.consultant?.name || "Consultant",
+          whatHappened: p.refundReason || "",
+          method: p.method || "",
+          methodLabel: refunds.methodLabel(p.method),
+          failedAt: p.failedAt,
+          refundFrom: refunds.refundFrom(p.failedAt),
+          lastDate: refunds.lastDateFor(p.failedAt),
+        })),
+        // calls that connected: can be sent for admin review
+        reviewable: reviewable.map((p) => ({
+          paymentId: String(p._id),
+          sessionId: p.session?._id ? String(p.session._id) : "",
+          amount: p.amount,
+          minutes: p.minutes,
+          packageLabel: p.packageLabel || "",
+          consultantName: p.consultant?.name || "Consultant",
+          method: p.method || "",
+          methodLabel: refunds.methodLabel(p.method),
+          startedAt: p.startedAt,
+          ...refunds.callTime(p),
+          lastDate: new Date(
+            +new Date(p.startedAt) + REVIEW_WINDOW_DAYS() * 86400000,
+          ),
+        })),
+        reasons: Object.entries(refunds.REASON_LABELS).map(([id, label]) => ({
+          id,
+          label,
+        })),
+        reviewReasons: Object.entries(refunds.REVIEW_LABELS).map(
+          ([id, label]) => ({ id, label }),
+        ),
+      },
+    });
+  } catch (error) {
+    serverError(res, "Refunds Error", error);
+  }
+};
+
+// POST /consultants/refunds  body: { paymentId, reason, details }
+// Server decides: call never connected = refund (full), connected = review (admin decides amount)
+exports.createRefundRequest = async (req, res) => {
+  try {
+    if (!isId(req.body?.paymentId)) return fail(res, 400, "Choose the call.");
+    const r = await refunds.createRequest({
+      user: req.userId,
+      paymentDocId: req.body.paymentId,
+      reason: String(req.body?.reason || ""),
+      details: req.body?.details,
+    });
+    res.status(201).json({
+      success: true,
+      message:
+        "Refund request sent. You will get a notification when the admin decides.",
+      data: refunds.requestView(r),
+    });
+  } catch (error) {
+    if (error instanceof refunds.RefundError)
+      return fail(res, error.status, error.message);
+    serverError(res, "Refund Request Error", error);
   }
 };

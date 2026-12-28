@@ -273,6 +273,7 @@ exports.updateApplicationStatus = async (req, res) => {
       });
     }
 
+    const before = await JobApplication.findById(appId).select("status").lean();
     const updated = await JobApplication.findByIdAndUpdate(
       appId,
       { status },
@@ -284,6 +285,31 @@ exports.updateApplicationStatus = async (req, res) => {
         success: false,
         message: "Application not found.",
       });
+    }
+
+    // NEW (25 Dec): tell the applicant (Notifications screen + phone pop-up).
+    // A failed notification never fails the status change.
+    if (before && before.status !== status && status !== "applied") {
+      try {
+        const jobDoc = await Rojgar.findById(updated.job).select("user jobName").lean();
+        if (jobDoc?.user && updated.applicant && String(jobDoc.user) !== String(updated.applicant)) {
+          const what = jobDoc.jobName ? ` for ${jobDoc.jobName}` : "";
+          const text = {
+            shortlisted: `You are shortlisted${what}.`,
+            hired: `Congratulations! You are hired${what}.`,
+            rejected: `Your application${what} was not selected this time.`,
+          }[status];
+          await Notification.create({
+            senderId: jobDoc.user,
+            receiverId: updated.applicant,
+            type: "job_application_status",
+            jobId: updated.job,
+            message: text,
+          });
+        }
+      } catch (e) {
+        console.error("application status notification error:", e.message);
+      }
     }
 
     res.status(200).json({

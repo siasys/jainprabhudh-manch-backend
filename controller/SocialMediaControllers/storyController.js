@@ -19,6 +19,16 @@ const {
 } = require("../../utils/visibility");
 const { mergeStoriesByOwner } = require("../../utils/storyGroups");
 
+// Privacy: a story item shared with chosen people (or followers / close
+// friends) can only be viewed, liked, commented or listed by its audience and
+// its owner. Anyone else gets the same 404 as for a missing item.
+const viewerMayUseItem = async (story, media, viewerId) => {
+  if ((media?.visibility || "public") === "public") return true;
+  const owner = story.userId?._id || story.userId;
+  if (String(owner) === String(viewerId)) return true;
+  return canViewItem(media, owner, await loadViewerContext(viewerId));
+};
+
 const createStory = asyncHandler(async (req, res) => {
   try {
     const userId = req.user._id;
@@ -174,22 +184,8 @@ const createStory = asyncHandler(async (req, res) => {
       });
     }
 
-    const senderUser = await User.findById(userId).select(
-      "fullName firstName businessName sadhuName tirthName accountType",
-    );
-    // Same name rule as the push hook (business / sadhu / tirth accounts have
-    // no fullName, which made "undefined mentioned you in a story").
-    const senderName =
-      (senderUser?.accountType === "business"
-        ? senderUser?.businessName
-        : senderUser?.accountType === "sadhu"
-          ? senderUser?.sadhuName
-          : senderUser?.accountType === "tirth"
-            ? senderUser?.tirthName
-            : senderUser?.fullName) ||
-      senderUser?.fullName ||
-      senderUser?.firstName ||
-      "Someone";
+    // 2.2.5: the mention text no longer carries the sender's name (it went
+    // stale after a rename); the app and the push title use the live name.
 
     const allMentionedUserIds = new Set();
     // mediaItem ka index track karo taaki mediaId mil sake
@@ -262,7 +258,9 @@ const createStory = asyncHandler(async (req, res) => {
               senderId: userId,
               receiverId: new mongoose.Types.ObjectId(mentionedId),
               type: "mention",
-              message: `${senderName} mentioned you in a story`,
+              // 2.2.5: no name in the text, the app shows the sender's current
+              // name next to it (a stored name went stale after a rename)
+              message: "mentioned you in a story",
               isRead: false,
               storyId: savedStory._id, // ✅ Story ID
               mediaId, // ✅ Media ID
@@ -676,7 +674,7 @@ const viewStory = asyncHandler(async (req, res) => {
 
   // 🔍 Find the specific media
   const media = story.media.id(mediaId);
-  if (!media) {
+  if (!media || !(await viewerMayUseItem(story, media, viewerId))) {
     return res.status(404).json({
       success: false,
       message: "Media not found in story",
@@ -782,7 +780,7 @@ const toggleStoryMediaLike = asyncHandler(async (req, res) => {
   }
 
   const media = story.media.id(mediaId);
-  if (!media) {
+  if (!media || !(await viewerMayUseItem(story, media, userId))) {
     return res
       .status(404)
       .json({ success: false, message: "Media not found in story" });
@@ -809,7 +807,7 @@ const toggleStoryMediaLike = asyncHandler(async (req, res) => {
           senderId: userId,
           receiverId: story.userId,
           type: "like",
-          message: `${req.user.fullName} liked your story`,
+          message: "liked your story", // 2.2.5: name comes from senderId
           storyId: storyId, // ✅ storyId field
           mediaId: mediaId, // ✅ mediaId field
         });
@@ -854,7 +852,7 @@ const getStoryMediaLikes = asyncHandler(async (req, res) => {
   }
 
   const media = story.media.id(mediaId);
-  if (!media) {
+  if (!media || !(await viewerMayUseItem(story, media, req.user._id))) {
     return res.status(404).json({
       success: false,
       message: "Media not found",
@@ -904,7 +902,7 @@ const addStoryMediaComment = asyncHandler(async (req, res) => {
   }
 
   const media = story.media.id(mediaId);
-  if (!media) {
+  if (!media || !(await viewerMayUseItem(story, media, userId))) {
     return res.status(404).json({
       success: false,
       message: "Media not found",
@@ -926,7 +924,7 @@ const addStoryMediaComment = asyncHandler(async (req, res) => {
         senderId: userId,
         receiverId: story.userId,
         type: "comment",
-        message: `${req.user.fullName} commented on your story`,
+        message: "commented on your story", // 2.2.5: name comes from senderId
         storyId: storyId, // ✅ storyId field
         mediaId: mediaId, // ✅ mediaId field
       });
@@ -1021,7 +1019,7 @@ const getStoryMediaComments = asyncHandler(async (req, res) => {
   }
 
   const media = story.media.id(mediaId);
-  if (!media) {
+  if (!media || !(await viewerMayUseItem(story, media, req.user._id))) {
     return res.status(404).json({
       success: false,
       message: "Media not found",

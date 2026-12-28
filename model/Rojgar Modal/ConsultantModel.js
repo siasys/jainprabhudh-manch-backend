@@ -93,6 +93,9 @@ const bookingSchema = new Schema(
     platformFee: { type: Number, default: 0 }, // NEW: 25% platform fee (price ke andar se)
     paymentStatus: { type: String, default: "free_test" },
     reminder: { type: Boolean, default: true },
+    // NEW (25 Dec): booked-call reminders — set once when sent, so each goes only once
+    remindedHourAt: { type: Date, default: null }, // "starts in 1 hour"
+    remindedSoonAt: { type: Date, default: null }, // "starts in 10 minutes"
     status: {
       type: String,
       enum: ["confirmed", "cancelled", "completed"],
@@ -225,6 +228,9 @@ const paymentSchema = new Schema(
         "refunded",
         "refund_failed",
         "failed",
+        // NEW (25 Dec, refund by request): call / extension nahi hua. Paisa platform ke paas,
+        // consultant ko kabhi nahi milta. User refund maangta hai, admin accept / reject karta hai.
+        "not_connected",
       ],
       default: "created",
       index: true,
@@ -239,6 +245,14 @@ const paymentSchema = new Schema(
     refundedAt: { type: Date, default: null },
     refundReason: { type: String, default: "" },
     refundError: { type: String, default: "" },
+    // NEW (25 Dec, refund by request): naya app refund card dikhata hai — call fail ho to
+    // user refund maangta hai (admin decide karta hai). Purana app / web (false) = pehle jaisa
+    // seedha auto refund.
+    refundByRequest: { type: Boolean, default: false },
+    failedAt: { type: Date, default: null }, // call / extension kab fail hua (not_connected)
+    // NEW (review): admin ne dropped call ka kuch paisa wapas diya (original payment mode me)
+    reviewRefundAmount: { type: Number, default: undefined }, // ₹
+    consultantShareBefore: { type: Number, default: undefined }, // ₹, review se pehle
   },
   { timestamps: true },
 );

@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const User = require("../../model/UserRegistrationModels/userModel");
+const { syncPersonNameFields, isPersonAccount } = require("../../utils/nameSync");
 const JainAadharApplication = require("../../model/UserRegistrationModels/jainAadharModel");
 const ScreenTime = require("../../model/UserRegistrationModels/screenTimeModel");
 const Block = require("../../model/Block User/Block");
@@ -2586,6 +2587,13 @@ const updateUserById = asyncHandler(async (req, res) => {
   const user = await User.findById(id);
   if (!user) {
     return res.status(404).json({ error: "User not found" });
+  }
+
+  // 2.2.5 name change: the app shows "firstName lastName" in many places, but
+  // the store app sends only fullName. Save all three so the new name shows
+  // in comments, likes, chat, stories and search, not only on the profile.
+  if (isPersonAccount(user.accountType)) {
+    syncPersonNameFields(updates, user);
   }
 
   // ====================================================
