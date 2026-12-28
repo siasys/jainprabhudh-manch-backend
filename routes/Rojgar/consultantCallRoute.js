@@ -234,9 +234,10 @@ router.post(
     const refuse = async (status, message) => {
       let back = null;
       if (payment)
-        back = await returnPayment(payment._id, "Extension was not applied").catch(
-          () => null,
-        );
+        back = await returnPayment(
+          payment._id,
+          "Extension was not applied",
+        ).catch(() => null);
       const byRequest = back?.status === "not_connected";
       return res.status(status).json({
         message: payment

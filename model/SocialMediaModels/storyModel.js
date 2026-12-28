@@ -53,6 +53,21 @@ const storySchema = new mongoose.Schema({
       caption: { type: String, default: "", maxlength: 500 },
       // ✅ NEW: post / mini that was shared to this story (tap -> opens it)
       sharedPost: { type: mongoose.Schema.Types.ObjectId, ref: "Post", default: null },
+      // 2.2.8 item 15: a story item a mentioned person added to their own
+      // story ("Reshared from @owner"). Only set on such items. The original
+      // audience is kept so the reshare never reaches people the original
+      // owner did not share it with.
+      resharedFrom: {
+        user: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+        story: { type: mongoose.Schema.Types.ObjectId, ref: "Story" },
+        media: { type: mongoose.Schema.Types.ObjectId },
+        visibility: { type: String },
+        allowedUsers: {
+          type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+          default: undefined,
+        },
+        ownerPrivate: { type: Boolean },
+      },
       // ✅ NEW: story privacy — public / followers / close_friends / only
       visibility: {
         type: String,

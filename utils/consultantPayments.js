@@ -26,7 +26,8 @@ const envNum = (v, def) => {
   return v === undefined || v === "" || !Number.isFinite(n) || n < 0 ? def : n;
 };
 // senior's rule (25 Dec): refund can be asked this many hours after the call failed. 0 = at once
-const REFUND_WAIT_HOURS = () => envNum(process.env.CONSULTANT_REFUND_WAIT_HOURS, 24);
+const REFUND_WAIT_HOURS = () =>
+  envNum(process.env.CONSULTANT_REFUND_WAIT_HOURS, 24);
 // last day to ask for a failed call's refund
 const REFUND_WINDOW_DAYS = () =>
   Math.max(1, Number(process.env.CONSULTANT_REFUND_WINDOW_DAYS) || 30);
@@ -182,7 +183,10 @@ const refundPayment = async (paymentDocId, reason = "Call did not happen") => {
 // Paisa platform ke paas rehta hai ("not_connected"), consultant ko nahi milta.
 // User Employment > Refunds me refund maangta hai (REFUND_WAIT_HOURS ke baad, REFUND_WINDOW_DAYS tak).
 // Ek hi baar: sirf paid / used se badalta hai, notification sirf pehli baar.
-const markNotConnected = async (paymentDocId, reason = "Call did not happen") => {
+const markNotConnected = async (
+  paymentDocId,
+  reason = "Call did not happen",
+) => {
   const doc = await ConsultantPayment.findOneAndUpdate(
     {
       _id: paymentDocId,
@@ -199,7 +203,11 @@ const markNotConnected = async (paymentDocId, reason = "Call did not happen") =>
     },
     { new: true },
   );
-  if (!doc) return ConsultantPayment.findOne({ _id: paymentDocId, status: "not_connected" });
+  if (!doc)
+    return ConsultantPayment.findOne({
+      _id: paymentDocId,
+      status: "not_connected",
+    });
   const from = new Date(+doc.failedAt + REFUND_WAIT_HOURS() * 3600000);
   let name = "the consultant";
   try {
@@ -209,7 +217,10 @@ const markNotConnected = async (paymentDocId, reason = "Call did not happen") =>
   } catch {
     /* name is only for the message */
   }
-  const what = doc.kind === "extension" ? "The extra time for your call" : `Your call with ${name}`;
+  const what =
+    doc.kind === "extension"
+      ? "The extra time for your call"
+      : `Your call with ${name}`;
   const when =
     REFUND_WAIT_HOURS() > 0
       ? `from ${indiaTime(from)} (within ${REFUND_WINDOW_DAYS()} days)`
@@ -225,7 +236,9 @@ const markNotConnected = async (paymentDocId, reason = "Call did not happen") =>
 // Naya app (refundByRequest) + feature ON = refund request; warna pehle jaisa seedha auto refund
 const byRequest = (doc) => !!doc?.refundByRequest && requestsEnabled();
 const returnPayment = async (paymentDocId, reason) => {
-  const doc = await ConsultantPayment.findById(paymentDocId).select("refundByRequest").lean();
+  const doc = await ConsultantPayment.findById(paymentDocId)
+    .select("refundByRequest")
+    .lean();
   if (!doc) return null;
   return byRequest(doc)
     ? markNotConnected(paymentDocId, reason)
@@ -323,11 +336,19 @@ const sweepStalePayments = async (extra = {}) => {
     // NEW (refund by request)
     if (!requestsEnabled()) {
       // feature band (rollback): bina request wale "not_connected" payments ka pehle jaisa auto refund
-      const { ConsultantRefundRequest } = require("../model/Rojgar Modal/ConsultantRefundModel");
-      const waiting = await ConsultantPayment.find({ ...extra, status: "not_connected" }).limit(20);
+      const {
+        ConsultantRefundRequest,
+      } = require("../model/Rojgar Modal/ConsultantRefundModel");
+      const waiting = await ConsultantPayment.find({
+        ...extra,
+        status: "not_connected",
+      }).limit(20);
       for (const p of waiting) {
         if (await ConsultantRefundRequest.exists({ payment: p._id })) continue;
-        await refundPayment(p._id, p.refundReason || "Call was not connected").catch(() => {});
+        await refundPayment(
+          p._id,
+          p.refundReason || "Call was not connected",
+        ).catch(() => {});
       }
     }
     // refund requests ke adhe kaam (server beech me ruka) + Razorpay refund ki halat

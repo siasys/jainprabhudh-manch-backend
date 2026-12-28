@@ -57,6 +57,8 @@ const notificationSchema = new mongoose.Schema(
         "consultant_call",
         // NEW (25 Dec): employer changed your application (shortlisted / hired / rejected)
         "job_application_status",
+        // 2.2.8 item 15: a mentioned person added your story to theirs
+        "story_reshare",
       ],
       required: true,
     },
@@ -151,19 +153,14 @@ notificationSchema.post("save", async function (doc) {
     // bhejne wale ka naam nikaalo
     let senderName = "Someone";
     try {
-      const sender = await User.findById(doc.senderId).select(
-        "fullName firstName businessName sadhuName tirthName accountType",
-      );
+      const { DISPLAY_NAME_FIELDS, displayNameOf } = require("../../utils/displayName");
+      const sender = await User.findById(doc.senderId)
+        .select(DISPLAY_NAME_FIELDS)
+        .lean();
       if (sender) {
-        senderName =
-          sender.accountType === "business"
-            ? sender.businessName
-            : sender.accountType === "sadhu"
-              ? sender.sadhuName
-              : sender.accountType === "tirth"
-                ? sender.tirthName
-                : sender.fullName || sender.firstName;
-        senderName = senderName || "Someone";
+        // 2.2.8 item 9: an empty business / Sadhu / Tirth name falls back
+        // to the person's name (it showed "Someone")
+        senderName = displayNameOf(sender) || "Someone";
       }
     } catch (e) {}
     // type-wise body (English). Agar message diya hai to wahi use hoga.
@@ -194,6 +191,8 @@ notificationSchema.post("save", async function (doc) {
       consultant_booking: "booked a consultation with you",
       consultant_call: "is calling you",
       job_application_status: "updated your job application",
+      // 2.2.8 item 15
+      story_reshare: "added your story to their story",
     };
     const body =
       doc.message ||

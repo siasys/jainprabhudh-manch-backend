@@ -17,6 +17,10 @@ const { convertS3UrlToCDN } = require("../../utils/s3Utils");
 const expressAsyncHandler = require("express-async-handler");
 const { containsBadWords } = require("../../utils/filterBadWords");
 const { sendPushToUsers } = require("../../config/firebaseAdmin");
+// 2.2.8 item 9: business / Sadhu / Tirth accounts by their own name
+const { DISPLAY_NAME_FIELDS, displayNameOf } = require("../../utils/displayName");
+// 2.2.8 item 18: story replies show the story in the chat
+const { buildStoryReply, attachStoryState } = require("../../utils/storyReply");
 
 exports.sharePost = async (req, res) => {
   try {
@@ -163,7 +167,7 @@ exports.createMessage = async (req, res) => {
             .select("name sanghName sanghImage officeBearers")
             .lean()
         : User.findById(sender)
-            .select("firstName lastName profilePicture blockedUsers username jainAadharStatus")
+            .select(`${DISPLAY_NAME_FIELDS} profilePicture blockedUsers username jainAadharStatus`)
             .lean(),
       receiverType === "sangh"
         ? HierarchicalSangh.findById(receiver).select("_id").lean()
@@ -212,9 +216,11 @@ exports.createMessage = async (req, res) => {
       }
       senderInfo = {
         _id: senderDoc._id,
-        fullName: `${senderDoc.firstName} ${senderDoc.lastName}`,
+        // 2.2.8 item 9: business name for a business (was first + last name)
+        fullName: displayNameOf(senderDoc),
         profilePicture: senderDoc.profilePicture,
         type: "user",
+        accountType: senderDoc.accountType,
       };
     }
 
@@ -262,6 +268,28 @@ exports.createMessage = async (req, res) => {
     const attachments = messageData.attachments;
     if (replyToId) messageData.replyTo = replyToId;
 
+    // 2.2.8 item 18: a reply / comment on a story keeps which story it was
+    // (only a story the sender may see, owned by the receiver)
+    if (req.body.storyId && senderType !== "sangh" && receiverType !== "sangh") {
+      try {
+        const storyReply = await buildStoryReply({
+          storyId: req.body.storyId,
+          mediaId: req.body.storyMediaId,
+          kind: req.body.storyReplyKind,
+          text: req.body.storyCommentText,
+          senderId: sender,
+          receiverId: receiver,
+          thumbnailHint: req.body.storyThumbnail,
+        });
+        if (storyReply) {
+          messageData.storyReply = storyReply;
+          messageData.messageType = "story";
+        }
+      } catch (e) {
+        console.error("story reply preview failed:", e.message);
+      }
+    }
+
     // ⚡ Message save + reply preview + conversation update — teeno ek saath
     const newMessage = new Message(messageData);
     const upsertConversation = async () => {
@@ -282,7 +310,7 @@ exports.createMessage = async (req, res) => {
       replyToId
         ? Message.findById(replyToId)
             .select("message sender attachments")
-            .populate("sender", "firstName lastName fullName")
+            .populate("sender", DISPLAY_NAME_FIELDS)
             .lean()
             .catch(() => null)
         : Promise.resolve(null),
@@ -309,6 +337,10 @@ exports.createMessage = async (req, res) => {
       message: decryptedMessage,
     };
     if (replyPreview) responsePayload.replyTo = replyPreview;
+    if (responsePayload.storyReply) {
+      // just sent, so it can be opened (same shape as getMessages)
+      responsePayload.storyReply = { ...responsePayload.storyReply, available: true };
+    }
 
     // 2.2.6: REST handled delivery (or held it back for a block): the
     // app's later "sendMessage" must not relay a second copy, nor get round
@@ -698,12 +730,14 @@ exports.getMessages = async (req, res) => {
 
     let q = Message.find(query)
       .sort({ createdAt: -1 }) // newest first (latest messages pehle)
-      .populate("sender", "firstName lastName fullName profilePicture username jainAadharStatus")
-      .populate("receiver", "firstName lastName fullName profilePicture username jainAadharStatus")
+      // 2.2.8 item 9: + account type and its own names (additive), so the
+      // chat header and reply quotes can show a business by its name
+      .populate("sender", `${DISPLAY_NAME_FIELDS} profilePicture username jainAadharStatus`)
+      .populate("receiver", `${DISPLAY_NAME_FIELDS} profilePicture username jainAadharStatus`)
       .populate({
         path: "replyTo",
         select: "message sender attachments",
-        populate: { path: "sender", select: "firstName lastName fullName" },
+        populate: { path: "sender", select: DISPLAY_NAME_FIELDS },
       })
       .lean(); // ⚡ lean = plain objects, bahut tez (no mongoose hydration/toObject)
 
@@ -736,6 +770,13 @@ exports.getMessages = async (req, res) => {
 
       return obj;
     });
+
+    // 2.2.8 item 18: can the reader still open each story card?
+    try {
+      await attachStoryState(updatedMessages, req.user?._id || sender);
+    } catch (e) {
+      console.error("story reply state failed:", e.message);
+    }
 
     // Emit read receipt
     const io = getIo();
@@ -868,7 +909,7 @@ exports.getConversation = async (req, res) => {
     });
     const users = await User.find({ _id: { $in: [...userIds] } })
       .select(
-        "fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
+        "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
       .lean();
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));
@@ -929,8 +970,8 @@ exports.getMessageById = async (req, res) => {
     const { messageId } = req.params;
     // Find message by ID
     const message = await Message.findById(messageId)
-      .populate("sender", "firstName lastName profilePicture username jainAadharStatus")
-      .populate("receiver", "firstName lastName profilePicture username jainAadharStatus");
+      .populate("sender", `${DISPLAY_NAME_FIELDS} profilePicture username jainAadharStatus`)
+      .populate("receiver", `${DISPLAY_NAME_FIELDS} profilePicture username jainAadharStatus`);
     if (!message) {
       return res.status(404).json({ message: "Message not found" });
     }
@@ -1173,7 +1214,7 @@ exports.sendImageMessage = async (req, res) => {
     // 2.2.6 (speed): both users in parallel, only the fields we need
     const [senderUser, receiverUser] = await Promise.all([
       User.findById(sender)
-        .select("firstName lastName fullName profilePicture blockedUsers")
+        .select(`${DISPLAY_NAME_FIELDS} profilePicture blockedUsers`)
         .lean(),
       User.findById(receiver).select("_id blockedUsers").lean(),
     ]);
@@ -1214,7 +1255,7 @@ exports.sendImageMessage = async (req, res) => {
       try {
         const rt = await Message.findById(newMessage.replyTo)
           .select("message sender attachments")
-          .populate("sender", "firstName lastName fullName");
+          .populate("sender", DISPLAY_NAME_FIELDS);
         if (rt) {
           imgReplyPreview = {
             _id: rt._id,
@@ -1231,9 +1272,8 @@ exports.sendImageMessage = async (req, res) => {
     imgPayload.message = "Image"; // 2.2.6: readable text, not the stored cipher
     if (imgReplyPreview) imgPayload.replyTo = imgReplyPreview;
 
-    const imgSenderName =
-      senderUser.fullName ||
-      [senderUser.firstName, senderUser.lastName].filter(Boolean).join(" ");
+    // 2.2.8 item 9: business name for a business
+    const imgSenderName = displayNameOf(senderUser);
     markEmitted(newMessage._id); // see createMessage
     if (!imgBlocked) {
       io.to(receiver.toString()).emit("newMessage", {
@@ -1242,6 +1282,7 @@ exports.sendImageMessage = async (req, res) => {
           _id: senderUser._id,
           fullName: imgSenderName,
           profilePicture: senderUser.profilePicture,
+          accountType: senderUser.accountType,
         },
       });
       // 2.2.6: photo messages had no push at all; same push as text

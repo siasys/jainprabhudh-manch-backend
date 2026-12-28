@@ -15,6 +15,10 @@ require.cache[interestPath] = {
 
 const Friendship = require("../model/SocialMediaModels/friendshipModel");
 const User = require("../model/UserRegistrationModels/userModel");
+// 2.2.8 item 16: followUser also writes the follow notification
+const Notification = require("../model/SocialMediaModels/notificationModel");
+Notification.deleteMany = async () => ({ deletedCount: 0 });
+Notification.create = async (doc) => ({ ...doc, toObject: () => doc });
 const { followUser } = require("../controller/SocialMediaControllers/friendshipController");
 
 const ME = "64b000000000000000000001";

@@ -384,6 +384,11 @@ scheduleScoreJobs();
 server.listen(PORT, () => {
   console.log(`✅ Server (HTTP + WebSocket) running on port ${PORT}`);
 });
+// 2.2.8 item 12: publish scheduled posts when their time comes and send
+// their tag / collaborator notifications then. It was imported but never
+// started, so scheduled posts stayed "scheduled" (left out of the Home and
+// Minis feeds) and their people were never told.
+startPostScheduler();
 
 // // Function to delete expired stories every hour
 // const deleteExpiredStories = async () => {

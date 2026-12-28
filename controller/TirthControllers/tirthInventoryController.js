@@ -9,6 +9,7 @@ const {
 } = require("../../model/TirthModels/tirthInventoryModel");
 const { successResponse, errorResponse } = require("../../utils/apiResponse");
 const { isUserTirthManager } = require("../../middlewares/tirthBookingAccess");
+const X = require("../../utils/inventoryExpiry");
 
 const DEFAULT_CATEGORIES = [
   "Ghee",
@@ -25,6 +26,77 @@ const toDay = (v) => {
   return isNaN(d.getTime()) ? null : d;
 };
 
+const r3 = (n) => Math.round(Number(n) * 1000) / 1000;
+
+/* an error with an HTTP status, for the stock helpers below */
+const httpErr = (status, message) =>
+  Object.assign(new Error(message), { status });
+
+/* the item's stock lots to save; stock saved before lots is one lot */
+const currentBatches = (item) =>
+  X.batchesOf(item).map((b) => ({
+    ...(b._id ? { _id: b._id } : {}),
+    quantity: r3(b.quantity),
+    expiryDate: b.expiryDate || null,
+    receivedAt: b.receivedAt || new Date(),
+  }));
+
+/* earliest expiry of the stock — kept on the item for older apps */
+const earliestExpiry = (batches) =>
+  X.batchesOf({ batchesReady: true, batches })[0]?.expiryDate || null;
+
+/**
+ * Change an item's stock safely: read, work out the new lots, and write
+ * only if nobody changed the stock in between (stockRev); else read again.
+ * change(item) -> {batches, extraSet?}. Lots always add up to the stock.
+ */
+const changeStock = async (itemId, change) => {
+  for (let i = 0; i < 8; i += 1) {
+    const item = await TirthItem.findById(itemId).lean();
+    if (!item || item.status === "deleted") throw httpErr(404, "Item not found");
+    const out = await change(item);
+    const batches = out.batches.filter((b) => Number(b.quantity) > 0);
+    const rev = item.stockRev || 0;
+    const r = await TirthItem.updateOne(
+      {
+        _id: item._id,
+        status: "active",
+        stockRev: rev === 0 ? { $in: [0, null] } : rev,
+      },
+      {
+        $set: {
+          batches,
+          stock: X.batchTotal(batches),
+          batchesReady: true,
+          expiryDate: earliestExpiry(batches),
+          ...(out.extraSet || {}),
+        },
+        $inc: { stockRev: 1 },
+      },
+    );
+    if ((r.matchedCount ?? r.n ?? 0) > 0) {
+      return { before: item, out, item: await TirthItem.findById(itemId).lean() };
+    }
+    // someone else changed it first: wait a little (spread out) and read again
+    await new Promise((r) => setTimeout(r, 5 + Math.random() * 25 * (i + 1)));
+  }
+  throw httpErr(409, "The stock changed at the same time. Please try again.");
+};
+
+/* item for the app: its lots and expiry worked out by the shared rule */
+const withExpiry = (i, kitchenIds, now) => ({
+  ...i,
+  id: String(i._id),
+  isKitchen: kitchenIds ? kitchenIds.has(String(i.categoryId)) : undefined,
+  expiry: X.itemExpiry(i, now),
+  batches: X.batchesOf(i).map((b) => ({
+    ...b,
+    id: b._id ? String(b._id) : undefined,
+    state: X.expiryState(b.expiryDate, now),
+    daysLeft: X.daysLeft(b.expiryDate, now),
+  })),
+});
+
 const escapeRx = (s) =>
   String(s)
     .trim()
@@ -39,8 +111,25 @@ const ensureCategories = async (tirthId, userId) => {
   if (count > 0) return;
 
   await TirthCategory.insertMany(
-    DEFAULT_CATEGORIES.map((name) => ({ tirthId, name, createdBy: userId })),
+    DEFAULT_CATEGORIES.map((name) => ({
+      tirthId,
+      name,
+      isKitchen: X.isKitchenGroupName(name),
+      createdBy: userId,
+    })),
   );
+};
+
+/* groups saved before `isKitchen` existed: their default name decides,
+   once; after that a rename keeps the flag */
+const markKitchenGroups = async (tirthId) => {
+  const unset = { tirthId, isKitchen: { $exists: false } };
+  if (!(await TirthCategory.exists(unset))) return;
+  await TirthCategory.updateMany(
+    { ...unset, name: { $in: [/^\s*kitchen stock\s*$/i, /^\s*ghee\s*$/i] } },
+    { $set: { isKitchen: true } },
+  );
+  await TirthCategory.updateMany(unset, { $set: { isKitchen: false } });
 };
 
 /* ==================================================================
@@ -54,6 +143,7 @@ const getCategories = async (req, res) => {
   try {
     const { tirthId } = req.params;
     await ensureCategories(tirthId, req.user?._id);
+    await markKitchenGroups(tirthId);
 
     const categories = await TirthCategory.find({ tirthId, status: "active" })
       .sort({ name: 1 })
@@ -112,6 +202,7 @@ const createCategory = async (req, res) => {
     const category = await TirthCategory.create({
       tirthId,
       name: clean,
+      isKitchen: X.isKitchenGroupName(clean),
       createdBy: req.user?._id,
     });
 
@@ -147,6 +238,10 @@ const updateCategory = async (req, res) => {
       return errorResponse(res, "Category name is required", 400);
     }
 
+    // a kitchen group stays a kitchen group after a rename
+    if (typeof category.isKitchen !== "boolean") {
+      category.isKitchen = X.isKitchenGroupName(category.name);
+    }
     category.name = String(name).trim();
     await category.save();
 
@@ -221,56 +316,44 @@ const getItems = async (req, res) => {
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(200, Number(req.query.limit) || 100);
 
-    const query = { tirthId, status: "active" };
-    if (categoryId && categoryId !== "all") query.categoryId = categoryId;
+    // Expiry depends on the lots and on today's date in India, so the
+    // list, the filters and the counts all use utils/inventoryExpiry.js
+    const now = new Date();
+    const [allItems, categories] = await Promise.all([
+      TirthItem.find({ tirthId, status: "active" })
+        .sort({ createdAt: -1 })
+        .lean(),
+      TirthCategory.find({ tirthId, status: "active" })
+        .select("name isKitchen")
+        .lean(),
+    ]);
+    const kitchenIds = new Set(
+      categories.filter(X.isKitchenGroup).map((c) => String(c._id)),
+    );
 
+    let list = allItems;
+    if (categoryId && categoryId !== "all") {
+      list = list.filter((i) => String(i.categoryId) === String(categoryId));
+    }
     if (search && String(search).trim()) {
       const rx = new RegExp(escapeRx(search), "i");
-      query.$or = [{ name: rx }, { itemCode: rx }, { supplier: rx }];
+      list = list.filter((i) =>
+        [i.name, i.itemCode, i.supplier].some((v) => rx.test(v || "")),
+      );
     }
+    // low | expiring (today..30 days, closest first) | expired
+    list = X.filterItems(list, filter, now);
 
-    const now = new Date();
-    const in30 = new Date(now.getTime() + 30 * 86400000);
-
-    if (filter === "low") query.$expr = { $lte: ["$stock", "$minStock"] };
-    if (filter === "expiring") {
-      query.expiryDate = { $gte: now, $lte: in30 };
-    }
-    if (filter === "expired") query.expiryDate = { $lt: now };
-
-    const [items, total, allItems, categoryCount] = await Promise.all([
-      TirthItem.find(query)
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      TirthItem.countDocuments(query),
-      // stats ke liye poora data (filter se independent)
-      TirthItem.find({ tirthId, status: "active" })
-        .select("stock minStock expiryDate")
-        .lean(),
-      TirthCategory.countDocuments({ tirthId, status: "active" }),
-    ]);
+    const total = list.length;
+    const items = list.slice((page - 1) * limit, page * limit);
 
     const stats = {
-      totalItems: allItems.length,
-      lowStock: 0,
-      expiringSoon: 0,
-      expired: 0,
-      categories: categoryCount,
+      ...X.inventoryCounts(allItems, now),
+      categories: categories.length,
     };
 
-    allItems.forEach((it) => {
-      if (Number(it.stock) <= Number(it.minStock)) stats.lowStock += 1;
-      if (it.expiryDate) {
-        const exp = new Date(it.expiryDate);
-        if (exp < now) stats.expired += 1;
-        else if (exp <= in30) stats.expiringSoon += 1;
-      }
-    });
-
     return successResponse(res, {
-      items: items.map((i) => ({ ...i, id: String(i._id) })),
+      items: items.map((i) => withExpiry(i, kitchenIds, now)),
       stats,
       pagination: {
         page,
@@ -301,6 +384,7 @@ const createItem = async (req, res) => {
       supplier,
       supplierPhone,
       expiryDate,
+      noExpiry,
       note,
     } = req.body;
 
@@ -315,6 +399,20 @@ const createItem = async (req, res) => {
       status: "active",
     });
     if (!category) return errorResponse(res, "Category not found", 404);
+
+    // kitchen items: an expiry date, or "Does not expire"
+    const doesNotExpire = noExpiry === true || noExpiry === "true";
+    const expiry = doesNotExpire ? null : toDay(expiryDate);
+    if (expiryDate && !doesNotExpire && !expiry) {
+      return errorResponse(res, "The expiry date is not valid", 400);
+    }
+    if (X.isKitchenGroup(category) && !doesNotExpire && !expiry) {
+      return errorResponse(
+        res,
+        "Please choose the expiry date of this kitchen item, or choose 'Does not expire'. If you do not see these boxes, please update the app.",
+        400,
+      );
+    }
 
     // INV1000 se shuru, har tirth ki apni series
     const count = await TirthItem.countDocuments({ tirthId });
@@ -333,7 +431,13 @@ const createItem = async (req, res) => {
       minStock: Math.max(0, Number(minStock) || 0),
       supplier: supplier || "",
       supplierPhone: supplierPhone || "",
-      expiryDate: toDay(expiryDate),
+      expiryDate: expiry,
+      noExpiry: doesNotExpire,
+      batches:
+        openingStock > 0
+          ? [{ quantity: openingStock, expiryDate: expiry, receivedAt: new Date() }]
+          : [],
+      batchesReady: true,
       note: note || "",
       createdBy: req.user?._id,
     });
@@ -348,6 +452,7 @@ const createItem = async (req, res) => {
         quantity: openingStock,
         reason: "correction",
         stockAfter: openingStock,
+        expiryDate: expiry,
         note: "Opening stock",
         createdBy: req.user?._id,
       });
@@ -391,38 +496,99 @@ const updateItem = async (req, res) => {
       supplier,
       supplierPhone,
       expiryDate,
+      noExpiry,
       note,
     } = req.body;
 
-    if (name !== undefined) item.name = String(name).trim();
+    // plain fields: written with $set, so the stock and its lots are never
+    // overwritten by an edit made at the same time as a Stock In / Out
+    const set = {};
+    if (name !== undefined) set.name = String(name).trim();
 
+    let category = null;
     if (
       categoryId !== undefined &&
       String(categoryId) !== String(item.categoryId)
     ) {
-      const category = await TirthCategory.findOne({
+      category = await TirthCategory.findOne({
         _id: categoryId,
         tirthId: item.tirthId,
         status: "active",
       });
       if (!category) return errorResponse(res, "Category not found", 404);
-      item.categoryId = category._id;
-      item.categoryName = category.name;
+      set.categoryId = category._id;
+      set.categoryName = category.name;
+    } else {
+      category = await TirthCategory.findById(item.categoryId).lean();
     }
 
-    if (unit !== undefined && UNITS.includes(unit)) item.unit = unit;
-    if (minStock !== undefined)
-      item.minStock = Math.max(0, Number(minStock) || 0);
-    if (supplier !== undefined) item.supplier = supplier;
-    if (supplierPhone !== undefined) item.supplierPhone = supplierPhone;
-    if (expiryDate !== undefined) item.expiryDate = toDay(expiryDate);
-    if (note !== undefined) item.note = note;
+    if (unit !== undefined && UNITS.includes(unit)) set.unit = unit;
+    if (minStock !== undefined) set.minStock = Math.max(0, Number(minStock) || 0);
+    if (supplier !== undefined) set.supplier = supplier;
+    if (supplierPhone !== undefined) set.supplierPhone = supplierPhone;
+    if (note !== undefined) set.note = note;
 
-    await item.save();
+    /* ---- expiry ---- */
+    const doesNotExpire =
+      noExpiry === undefined
+        ? !!item.noExpiry
+        : noExpiry === true || noExpiry === "true";
+    if (noExpiry !== undefined) set.noExpiry = doesNotExpire;
+    let newExpiry; // undefined = not changed
+    if (doesNotExpire && noExpiry !== undefined) newExpiry = null;
+    else if (expiryDate !== undefined) {
+      newExpiry = toDay(expiryDate);
+      if (expiryDate && !newExpiry) {
+        return errorResponse(res, "The expiry date is not valid", 400);
+      }
+    }
+    // the new app sends noExpiry; then a kitchen item needs one of the two
+    if (
+      noExpiry !== undefined &&
+      expiryDate !== undefined &&
+      !doesNotExpire &&
+      !newExpiry &&
+      X.isKitchenGroup(category)
+    ) {
+      return errorResponse(
+        res,
+        "Please choose the expiry date of this kitchen item, or choose 'Does not expire'.",
+        400,
+      );
+    }
+    const expiryChanged =
+      newExpiry !== undefined &&
+      X.dayKey(newExpiry) !== X.dayKey(item.expiryDate);
+
+    try {
+      if (expiryChanged) {
+        // the date belongs to the stock: only one lot can take a new date
+        await changeStock(item._id, (cur) => {
+          const lots = currentBatches(cur);
+          if (lots.length > 1) {
+            throw httpErr(
+              400,
+              `This item has stock with ${lots.length} different expiry dates. Add new stock with Stock In, or write off expired stock.`,
+            );
+          }
+          if (lots.length === 1) lots[0].expiryDate = newExpiry;
+          return {
+            batches: lots,
+            // no stock: the date waits for the next Stock In
+            extraSet: lots.length ? set : { ...set, expiryDate: newExpiry },
+          };
+        });
+      } else if (Object.keys(set).length) {
+        await TirthItem.updateOne({ _id: item._id }, { $set: set });
+      }
+    } catch (e) {
+      if (e.status) return errorResponse(res, e.message, e.status);
+      throw e;
+    }
 
     return successResponse(res, {
       message: "Item updated successfully",
-      item,
+      item: withExpiry(await TirthItem.findById(item._id).lean(), null, new Date()),
     });
   } catch (error) {
     return errorResponse(res, error.message, 500);
@@ -468,7 +634,8 @@ const deleteItem = async (req, res) => {
 const addMovement = async (req, res) => {
   try {
     const { itemId } = req.params;
-    const { type, quantity, reason, person, note, date } = req.body;
+    const { type, quantity, reason, person, note, date, expiryDate } =
+      req.body;
 
     if (!["in", "out"].includes(type)) {
       return errorResponse(res, "Type 'in' ya 'out' hona chahiye", 400);
@@ -491,32 +658,69 @@ const addMovement = async (req, res) => {
       );
     }
 
-    if (type === "out" && qty > Number(item.stock)) {
-      return errorResponse(
-        res,
-        `Sirf ${item.stock} ${item.unit} stock hai, itna nikaal nahi sakte`,
-        400,
-      );
-    }
-
     const allowed = type === "in" ? IN_REASONS : OUT_REASONS;
     const cleanReason = allowed.includes(reason) ? reason : "other";
 
-    const newStock =
-      type === "in" ? Number(item.stock) + qty : Number(item.stock) - qty;
+    /* ---- stock in: a new lot with its expiry date ---- */
+    let lotExpiry = null;
+    if (type === "in") {
+      if (expiryDate) {
+        lotExpiry = toDay(expiryDate);
+        if (!lotExpiry) {
+          return errorResponse(res, "The expiry date is not valid", 400);
+        }
+      }
+      const category = await TirthCategory.findById(item.categoryId).lean();
+      if (!lotExpiry && !item.noExpiry && X.isKitchenGroup(category)) {
+        return errorResponse(
+          res,
+          "Please enter the expiry date of this stock. If you do not see the box, please update the app.",
+          400,
+        );
+      }
+    }
 
-    item.stock = newStock;
-    await item.save();
+    let result;
+    try {
+      result = await changeStock(item._id, (cur) => {
+        const lots = currentBatches(cur);
+        if (type === "in") {
+          lots.push({
+            quantity: qty,
+            expiryDate: lotExpiry,
+            receivedAt: new Date(),
+          });
+          return { batches: lots };
+        }
+        if (qty > X.batchTotal(lots)) {
+          throw httpErr(
+            400,
+            `Sirf ${cur.stock} ${cur.unit} stock hai, itna nikaal nahi sakte`,
+          );
+        }
+        // use: earliest good stock first; "Expired": expired stock first
+        const t = X.takeFromBatches(lots, qty, {
+          expiredFirst: cleanReason === "expired",
+        });
+        return { batches: t.batches, taken: t.taken };
+      });
+    } catch (e) {
+      if (e.status) return errorResponse(res, e.message, e.status);
+      throw e;
+    }
+    const saved = result.item;
 
     const movement = await TirthMovement.create({
-      tirthId: item.tirthId,
-      itemId: item._id,
-      itemName: item.name,
-      unit: item.unit,
+      tirthId: saved.tirthId,
+      itemId: saved._id,
+      itemName: saved.name,
+      unit: saved.unit,
       type,
       quantity: qty,
       reason: cleanReason,
-      stockAfter: newStock,
+      stockAfter: saved.stock,
+      expiryDate: type === "in" ? lotExpiry : null,
+      batches: type === "out" ? result.out.taken : undefined,
       person: person || "",
       note: note || "",
       date: toDay(date) || new Date(),
@@ -526,10 +730,10 @@ const addMovement = async (req, res) => {
     return successResponse(res, {
       message:
         type === "in"
-          ? `${qty} ${item.unit} stock added`
-          : `${qty} ${item.unit} stock issued`,
+          ? `${qty} ${saved.unit} stock added`
+          : `${qty} ${saved.unit} stock issued`,
       movement,
-      item,
+      item: withExpiry(saved, null, new Date()),
     });
   } catch (error) {
     console.error("❌ addMovement error:", error);

@@ -53,6 +53,9 @@ const tirthAnnouncementSchema = new mongoose.Schema(
     // manager chahe to upar pin kar sakta hai
     isPinned: { type: Boolean, default: false },
 
+    // manager ne chhupa di — feed / tirth page par nahi, Manage me dikhegi
+    isHidden: { type: Boolean, default: false },
+
     views: { type: Number, default: 0 },
 
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },

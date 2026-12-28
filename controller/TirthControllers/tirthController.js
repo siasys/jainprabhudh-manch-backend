@@ -74,6 +74,10 @@ const {
   extractS3KeyFromUrl,
   convertS3UrlToCDN,
 } = require("../../utils/s3Utils");
+const {
+  findTirthErrors,
+  normalizeContactPhones,
+} = require("../../utils/tirthRequired");
 
 /* ==================================================================
    HELPERS
@@ -97,6 +101,20 @@ const toBool = (v, def = false) => {
   if (v === undefined || v === null || v === "") return def;
   if (typeof v === "boolean") return v;
   return v === "true" || v === "1" || v === 1;
+};
+
+/**
+ * Zaroori boxes khaali ho to 400 — catch nayi uploaded files bhi hata deta hai.
+ * `form` me sirf wahi parts do jinhe check karna hai.
+ */
+const requireComplete = (form) => {
+  const missing = findTirthErrors(form);
+  if (!missing.length) return;
+  const shown = missing.slice(0, 5).map((e) => e.msg);
+  if (missing.length > 5) shown.push(`${missing.length - 5} more`);
+  const err = new Error(`Please complete the form: ${shown.join(", ")}`);
+  err.statusCode = 400;
+  throw err;
 };
 
 /**
@@ -322,8 +340,21 @@ const submitTirthApplication = async (req, res) => {
 
     const payload = buildTirthPayload(req.body);
 
-    if (!payload.basic?.name) {
-      return errorResponse(res, "Tirth name is required", 400);
+    requireComplete({
+      basic: payload.basic || {},
+      contact: payload.contact || {},
+      address: payload.address || {},
+      nearbyInfo: payload.nearbyInfo || {},
+      team: payload.team || {},
+      photoCount: photos.length,
+    });
+
+    // one saved format for the Tirth numbers: +<code><number>
+    if (payload.contact) {
+      payload.contact = normalizeContactPhones(
+        payload.contact,
+        payload.address?.country,
+      );
     }
 
     const tirth = new Tirth({
@@ -374,7 +405,7 @@ const submitTirthApplication = async (req, res) => {
       ).catch(() => {});
     }
 
-    return errorResponse(res, error.message, 500);
+    return errorResponse(res, error.message, error.statusCode || 500);
   }
 };
 
@@ -446,30 +477,35 @@ const updateTirthDetails = async (req, res) => {
     });
 
     // photos — frontend jo list bhejta hai wahi final (removed hate hue)
-    if (req.body.photos !== undefined) {
-      const kept = parseMaybeJSON(req.body.photos, null);
-      if (Array.isArray(kept)) {
-        const removed = (tirth.photos || []).filter((p) => !kept.includes(p));
-        tirth.photos = kept;
+    const kept =
+      req.body.photos !== undefined
+        ? parseMaybeJSON(req.body.photos, null)
+        : null;
 
-        // S3 se hataye gaye photos delete
-        await Promise.all(
-          removed.map(async (url) => {
-            try {
-              const key = extractS3KeyFromUrl(url);
-              if (key) {
-                await s3Client.send(
-                  new DeleteObjectCommand({
-                    Bucket: process.env.AWS_BUCKET_NAME,
-                    Key: key,
-                  }),
-                );
-              }
-            } catch (e) {
-              console.error("S3 delete failed:", url, e.message);
-            }
-          }),
-        );
+    // sirf jo parts bheje gaye wahi check (Property Info jaisi chhoti save chale)
+    // — purani photos storage se hatane se PEHLE
+    const check = { country: tirth.address?.country };
+    ["basic", "contact", "address", "nearbyInfo", "team"].forEach((k) => {
+      if (payload[k]) check[k] = tirth[k]?.toObject?.() || tirth[k];
+    });
+    if (Array.isArray(kept)) {
+      check.photoCount = kept.length + (req.files?.tirthPhoto?.length || 0);
+    }
+    requireComplete(check);
+
+    // one saved format for the Tirth numbers: +<code><number>
+    if (payload.contact) {
+      tirth.contact = normalizeContactPhones(
+        tirth.contact?.toObject?.() || tirth.contact || {},
+        tirth.address?.country,
+      );
+    }
+
+    let removed = [];
+    if (req.body.photos !== undefined) {
+      if (Array.isArray(kept)) {
+        removed = (tirth.photos || []).filter((p) => !kept.includes(p));
+        tirth.photos = kept;
       }
     }
 
@@ -482,6 +518,25 @@ const updateTirthDetails = async (req, res) => {
     }
 
     await tirth.save();
+
+    // save ho gaya — ab hataye gaye photos S3 se delete
+    await Promise.all(
+      removed.map(async (url) => {
+        try {
+          const key = extractS3KeyFromUrl(url);
+          if (key) {
+            await s3Client.send(
+              new DeleteObjectCommand({
+                Bucket: process.env.AWS_BUCKET_NAME,
+                Key: key,
+              }),
+            );
+          }
+        } catch (e) {
+          console.error("S3 delete failed:", url, e.message);
+        }
+      }),
+    );
 
     return successResponse(res, {
       message: "Tirth details updated successfully",
@@ -501,7 +556,7 @@ const updateTirthDetails = async (req, res) => {
         ),
       ).catch(() => {});
     }
-    return errorResponse(res, error.message, 500);
+    return errorResponse(res, error.message, error.statusCode || 500);
   }
 };
 
@@ -572,19 +627,10 @@ const updateTirthImages = async (req, res) => {
 // HARD DELETE — tirth aur uska saara juda data database + S3 se hamesha ke liye
 // hata deta hai. Wapas nahi aa sakta.
 //
-// Model file ka naam alag ho ya file na mile to wo model skip hota hai
-// (server crash nahi hota) aur Render logs me warning aati hai.
-const loadTirthModel = (file) => {
-  try {
-    return require(`../../model/TirthModels/${file}`);
-  } catch (e) {
-    console.warn(
-      `⚠️ [deleteTirth] model load nahi hua: ${file} — ${e.message}`,
-    );
-    return null;
-  }
-};
-
+// Order (safe to retry): 1. linked data  2. users' tirthRoles  3. the Tirth.
+// If a step fails, the Tirth stays and the app gets an honest error; the
+// next try removes only what is still there. Donation records are kept
+// (payments; they keep the Tirth name). The users' accounts stay.
 const deleteTirth = async (req, res) => {
   try {
     const { tirthId } = req.params;
@@ -594,14 +640,40 @@ const deleteTirth = async (req, res) => {
       return errorResponse(res, "Invalid tirth id", 400);
     }
 
-    const tirth = await Tirth.findById(tirthId);
-    if (!tirth) return errorResponse(res, "Tirth not found", 404);
-
     const User = require("../../model/UserRegistrationModels/userModel");
+    const requesterId = req.user?._id;
+    const myRoles = async () => {
+      if (!requesterId) return undefined;
+      const me = await User.findById(requesterId).select("tirthRoles").lean();
+      return (me?.tirthRoles || []).map((r) => ({
+        tirthId: String(r.tirthId),
+        role: r.role,
+      }));
+    };
+
+    const tirth = await Tirth.findById(tirthId);
+    if (!tirth) {
+      // already deleted (e.g. an earlier try that lost its answer): take a
+      // role that still points to it off this account, so the menu is right
+      if (requesterId) {
+        const pulled = await User.updateOne(
+          { _id: requesterId, "tirthRoles.tirthId": tirthId },
+          { $pull: { tirthRoles: { tirthId } } },
+        );
+        if ((pulled?.modifiedCount ?? pulled?.nModified ?? 0) > 0) {
+          return successResponse(res, {
+            message: "Tirth deleted successfully",
+            tirthId,
+            alreadyDeleted: true,
+            tirthRoles: await myRoles(),
+          });
+        }
+      }
+      return errorResponse(res, "Tirth not found", 404);
+    }
 
     // sirf owner (submittedBy) ya jiske paas is tirth ka tirthRole hai
     // wahi delete kar sake. req.user na ho to purana behaviour.
-    const requesterId = req.user?._id;
     if (requesterId) {
       const isOwner = String(tirth.submittedBy || "") === String(requesterId);
       let hasRole = false;
@@ -621,89 +693,38 @@ const deleteTirth = async (req, res) => {
     }
 
     const tirthObjId = tirth._id;
+    const cleanup = require("../../services/tirthCleanup");
 
-    /* ---------- 1. juda hua data collect + delete ---------- */
-    const Accounting = loadTirthModel("Tirthaccountingmodel");
-    const Announcement = loadTirthModel("tirthAnnouncementModel");
-    const Attendance = loadTirthModel("tirthAttendanceModel");
-    const Bhojan = loadTirthModel("tirthBhojanModel"); // { TirthBhojanSetting, TirthMenu, TirthFoodOrder }
-    const Booking = loadTirthModel("Tirthbookingmodel");
-    const Complaint = loadTirthModel("tirthComplaintModel");
-    const Employee = loadTirthModel("tirthEmployeeModel");
-    const Inventory = loadTirthModel("tirthInventoryModel"); // { TirthCategory, TirthItem, TirthMovement }
-    const Puja = loadTirthModel("tirthPujaModel"); // { TirthPujaType, TirthPujaBooking }
-    const Room = loadTirthModel("Tirthroommodel");
-
-    // S3 se hatane wali images — DB delete se PEHLE url nikal lo
-    const imageUrls = [...(tirth.photos || [])];
+    /* ---------- 1. linked data (media links read first) ---------- */
+    let imageUrls = [];
+    let deleted;
+    let rolesRemovedFrom;
     try {
-      if (Announcement) {
-        const a = await Announcement.find({ tirthId: tirthObjId })
-          .select("image")
-          .lean();
-        a.forEach((x) => x.image && imageUrls.push(x.image));
-      }
-      if (Employee) {
-        const e = await Employee.find({ tirthId: tirthObjId })
-          .select("photo")
-          .lean();
-        e.forEach((x) => x.photo && imageUrls.push(x.photo));
-      }
+      imageUrls = await cleanup.collectTirthMedia(tirthObjId, tirth);
+      deleted = await cleanup.removeTirthData(tirthObjId);
+      /* ---------- 2. sabhi users se tirthRoles hatao ---------- */
+      rolesRemovedFrom = await cleanup.removeTirthRoles(tirthObjId);
+      /* ---------- 3. tirth document hamesha ke liye delete ---------- */
+      await Tirth.deleteOne({ _id: tirthObjId });
     } catch (e) {
-      console.error("[deleteTirth] image list error:", e.message);
-    }
-
-    // [label, model] — model null ho to skip
-    const targets = [
-      ["accounting", Accounting],
-      ["announcements", Announcement],
-      ["attendance", Attendance],
-      ["bhojanSettings", Bhojan?.TirthBhojanSetting],
-      ["bhojanMenus", Bhojan?.TirthMenu],
-      ["foodOrders", Bhojan?.TirthFoodOrder],
-      ["roomBookings", Booking],
-      ["complaints", Complaint],
-      ["employees", Employee],
-      ["inventoryMovements", Inventory?.TirthMovement],
-      ["inventoryItems", Inventory?.TirthItem],
-      ["inventoryCategories", Inventory?.TirthCategory],
-      ["pujaBookings", Puja?.TirthPujaBooking],
-      ["pujaTypes", Puja?.TirthPujaType],
-      ["rooms", Room],
-    ];
-
-    const deleted = {};
-    const failed = [];
-    for (const [label, Model] of targets) {
-      if (!Model || typeof Model.deleteMany !== "function") {
-        failed.push(`${label} (model not loaded)`);
-        continue;
-      }
-      try {
-        const r = await Model.deleteMany({ tirthId: tirthObjId });
-        deleted[label] = r?.deletedCount ?? 0;
-      } catch (e) {
-        failed.push(`${label} (${e.message})`);
-        console.error(`[deleteTirth] ${label} delete failed:`, e.message);
-      }
-    }
-
-    /* ---------- 2. tirth document hamesha ke liye delete ---------- */
-    await Tirth.deleteOne({ _id: tirthObjId });
-
-    /* ---------- 3. sabhi users se tirthRoles hatao ---------- */
-    let rolesRemovedFrom = 0;
-    try {
-      const pulled = await User.updateMany(
-        { "tirthRoles.tirthId": tirthObjId },
-        { $pull: { tirthRoles: { tirthId: tirthObjId } } },
+      console.error(`[deleteTirth] ${tirthObjId} stopped:`, e.message);
+      return errorResponse(
+        res,
+        "The Tirth could not be deleted completely. Nothing else was changed. Please try again.",
+        500,
       );
-      rolesRemovedFrom = pulled?.modifiedCount ?? pulled?.nModified ?? 0;
-    } catch (e) {
-      console.error("[deleteTirth] tirthRoles cleanup failed:", e.message);
     }
 
-    /* ---------- 4. S3 images (background — response nahi rukega) ---------- */
+    /* ---------- 4. caches (feed / Tirth posts) ---------- */
+    try {
+      const { invalidatePattern } = require("../../utils/cache");
+      await invalidatePattern("combinedFeed:*");
+      await invalidatePattern(`tirthPosts:${tirthObjId}:*`);
+    } catch (e) {
+      console.error("[deleteTirth] cache clear failed:", e.message);
+    }
+
+    /* ---------- 5. S3 images (background — response nahi rukega) ---------- */
     const keys = [...new Set(imageUrls)]
       .map((url) => {
         try {
@@ -738,8 +759,7 @@ const deleteTirth = async (req, res) => {
     console.log(
       `🗑️ [deleteTirth] ${tirthObjId} deleted. related=${JSON.stringify(
         deleted,
-      )} roles=${rolesRemovedFrom} images=${keys.length}` +
-        (failed.length ? ` FAILED=${failed.join(", ")}` : ""),
+      )} roles=${rolesRemovedFrom} images=${keys.length}`,
     );
 
     return successResponse(res, {
@@ -748,7 +768,8 @@ const deleteTirth = async (req, res) => {
       rolesRemovedFrom,
       deleted,
       imagesRemoved: keys.length,
-      ...(failed.length ? { failed } : {}),
+      // the person's Tirth roles after the delete (app updates its menu)
+      tirthRoles: await myRoles().catch(() => undefined),
     });
   } catch (error) {
     console.error("Delete Tirth Error:", error);

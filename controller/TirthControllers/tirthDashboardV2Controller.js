@@ -6,6 +6,7 @@ const TirthComplaint = require("../../model/TirthModels/tirthComplaintModel");
 const TirthAnnouncement = require("../../model/TirthModels/tirthAnnouncementModel");
 const Donation = require("../../model/Donation/donation");
 const { TirthItem } = require("../../model/TirthModels/tirthInventoryModel");
+const { inventoryCounts } = require("../../utils/inventoryExpiry");
 const { TirthPujaBooking } = require("../../model/TirthModels/tirthPujaModel");
 const { successResponse, errorResponse } = require("../../utils/apiResponse");
 
@@ -42,7 +43,6 @@ const getTirthDashboard = async (req, res) => {
 
     const today = todayUTC();
     const tomorrow = addDays(today, 1);
-    const in30 = addDays(today, 30);
 
     const now = new Date();
     const monthStart = new Date(
@@ -147,7 +147,9 @@ const getTirthDashboard = async (req, res) => {
         .countDocuments({ tirthId, date: today }),
 
       TirthItem.find({ tirthId, status: "active" })
-        .select("name stock minStock unit expiryDate")
+        .select(
+          "name stock minStock unit expiryDate batches batchesReady createdAt updatedAt",
+        )
         .lean(),
 
       TirthAnnouncement.countDocuments({
@@ -212,12 +214,12 @@ const getTirthDashboard = async (req, res) => {
           });
         }
       }
-      if (it.expiryDate) {
-        const exp = new Date(it.expiryDate);
-        if (exp < now) inv.expired += 1;
-        else if (exp <= in30) inv.expiringSoon += 1;
-      }
     });
+    // expiring / expired: the same rule as the Inventory list
+    // (utils/inventoryExpiry.js — lots, end of the day in India)
+    const counts = inventoryCounts(items, now);
+    inv.expired = counts.expired;
+    inv.expiringSoon = counts.expiringSoon;
 
     /* ---- donations ---- */
     const don = {
@@ -295,10 +297,22 @@ const getTirthDashboard = async (req, res) => {
       actions.push({
         id: "expired",
         tab: "inventory",
+        filter: "expired",
         priority: 3,
         icon: "alert",
         label: `${inv.expired} item${inv.expired > 1 ? "s have" : " has"} expired`,
         count: inv.expired,
+      });
+    }
+    if (inv.expiringSoon > 0) {
+      actions.push({
+        id: "expiring",
+        tab: "inventory",
+        filter: "expiring",
+        priority: 3,
+        icon: "alert",
+        label: `${inv.expiringSoon} item${inv.expiringSoon > 1 ? "s expire" : " expires"} within 30 days`,
+        count: inv.expiringSoon,
       });
     }
     if (don.pendingCount > 0) {

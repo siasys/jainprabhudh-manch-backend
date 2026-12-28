@@ -32,7 +32,9 @@ const {
 } = require("../../utils/consultantPayments");
 // NEW (25 Dec): refund requests — user asks, admin accepts / rejects, refund to original mode
 const refunds = require("../../utils/consultantRefunds");
-const { ConsultantRefundRequest } = require("../../model/Rojgar Modal/ConsultantRefundModel");
+const {
+  ConsultantRefundRequest,
+} = require("../../model/Rojgar Modal/ConsultantRefundModel");
 startSweeper(); // atke hue payments ka auto refund (har 10 min)
 // NEW (25 Dec): booked call reminders (1 hour + 10 min before) — every minute
 const reminders = require("../../utils/consultantReminders");
@@ -1208,7 +1210,15 @@ const callQuote = async (req) => {
   const minutes = booking?.minutes || pkg.minutes;
   if (!(price > 0)) return { error: [400, "This call has no price."] };
   // UPDATED: customer sirf price deta hai, 25% usi me se (consultant ko price - 25%)
-  return { c, booking, pkg, price, minutes, platformFee: feeOf(price), amount: price };
+  return {
+    c,
+    booking,
+    pkg,
+    price,
+    minutes,
+    platformFee: feeOf(price),
+    amount: price,
+  };
 };
 
 // POST /consultants/:id/pay/order  body: { packageId, bookingId, refundByRequest }
@@ -1288,11 +1298,19 @@ const extensionQuote = async (req) => {
     kind: "call",
     status: "used",
   }).lean();
-  if (!base) return { error: [409, "The payment for this call was not found."] };
+  if (!base)
+    return { error: [409, "The payment for this call was not found."] };
   const perMinute = (base.price || 0) / Math.max(1, base.minutes || 1);
   const price = Math.max(1, Math.round(perMinute * minutes));
   // UPDATED: 25% price ke andar se
-  return { roomId, minutes, base, price, platformFee: feeOf(price), amount: price };
+  return {
+    roomId,
+    minutes,
+    base,
+    price,
+    platformFee: feeOf(price),
+    amount: price,
+  };
 };
 
 // POST /consultants/pay/extension-order  body: { room, minutes, refundByRequest }
@@ -1424,7 +1442,11 @@ exports.releasePayment = async (req, res) => {
             : {}),
         },
       });
-    if (["refunding", "refunded", "refund_failed", "not_connected"].includes(doc.status))
+    if (
+      ["refunding", "refunded", "refund_failed", "not_connected"].includes(
+        doc.status,
+      )
+    )
       return reply(doc);
     if (doc.kind !== "call" || !["paid", "used"].includes(doc.status))
       return fail(res, 409, "This payment cannot be refunded.");
@@ -1465,7 +1487,11 @@ let appRefundAdmin = null;
 try {
   appRefundAdmin = require("./consultantRefundAdminController");
 } catch (e) {
-  if (e.code !== "MODULE_NOT_FOUND" || !String(e.message).includes("consultantRefundAdminController")) throw e;
+  if (
+    e.code !== "MODULE_NOT_FOUND" ||
+    !String(e.message).includes("consultantRefundAdminController")
+  )
+    throw e;
 }
 
 // GET /consultants/refunds — my refund requests (status card), calls I can ask for
@@ -1486,13 +1512,20 @@ exports.getRefunds = async (req, res) => {
     }
     // OPTIONAL in-app refund admin (own module). Deleting it, or turning it off with
     // CONSULTANT_REFUND_ADMIN_APP=false, only hides the admin line.
-    const admin = appRefundAdmin ? appRefundAdmin.isRefundAdmin(req.user) : false;
+    const admin = appRefundAdmin
+      ? appRefundAdmin.isRefundAdmin(req.user)
+      : false;
     const [requests, refundable, reviewable, adminPending] = await Promise.all([
-      ConsultantRefundRequest.find({ user: me }).sort({ createdAt: -1 }).limit(30).lean(),
+      ConsultantRefundRequest.find({ user: me })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .lean(),
       refunds.refundablePayments(me),
       refunds.reviewablePayments(me),
       admin
-        ? ConsultantRefundRequest.countDocuments({ status: { $in: ["pending", "refund_failed"] } })
+        ? ConsultantRefundRequest.countDocuments({
+            status: { $in: ["pending", "refund_failed"] },
+          })
         : 0,
     ]);
     res.set("Cache-Control", "no-store");
@@ -1533,10 +1566,17 @@ exports.getRefunds = async (req, res) => {
           methodLabel: refunds.methodLabel(p.method),
           startedAt: p.startedAt,
           ...refunds.callTime(p),
-          lastDate: new Date(+new Date(p.startedAt) + REVIEW_WINDOW_DAYS() * 86400000),
+          lastDate: new Date(
+            +new Date(p.startedAt) + REVIEW_WINDOW_DAYS() * 86400000,
+          ),
         })),
-        reasons: Object.entries(refunds.REASON_LABELS).map(([id, label]) => ({ id, label })),
-        reviewReasons: Object.entries(refunds.REVIEW_LABELS).map(([id, label]) => ({ id, label })),
+        reasons: Object.entries(refunds.REASON_LABELS).map(([id, label]) => ({
+          id,
+          label,
+        })),
+        reviewReasons: Object.entries(refunds.REVIEW_LABELS).map(
+          ([id, label]) => ({ id, label }),
+        ),
       },
     });
   } catch (error) {
@@ -1557,11 +1597,13 @@ exports.createRefundRequest = async (req, res) => {
     });
     res.status(201).json({
       success: true,
-      message: "Refund request sent. You will get a notification when the admin decides.",
+      message:
+        "Refund request sent. You will get a notification when the admin decides.",
       data: refunds.requestView(r),
     });
   } catch (error) {
-    if (error instanceof refunds.RefundError) return fail(res, error.status, error.message);
+    if (error instanceof refunds.RefundError)
+      return fail(res, error.status, error.message);
     serverError(res, "Refund Request Error", error);
   }
 };

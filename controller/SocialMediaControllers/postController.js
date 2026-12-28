@@ -30,6 +30,8 @@ const BoostPlan = require("../../model/BoostPlan/BoostPlan");
 const mongoose = require("mongoose");
 const ContentView = require("../../model/SocialMediaModels/ContentView");
 const { parseVisibility } = require("../../utils/visibility");
+// 2.2.8 item 12: one invite per person, "post" / "mini" text, live
+const { sendCollabInvites } = require("../../utils/collabNotify");
 
 // const createPost = [
 //   upload.postMediaUpload,
@@ -830,6 +832,8 @@ const createPost = [
           parsedCollaborators = rawArr
             .map((id) => id?.toString())
             .filter((id) => id && id !== userId.toString())
+            // 2.2.8 item 12: the same person once (no double invite)
+            .filter((id, i, all) => all.indexOf(id) === i)
             .slice(0, 5); // max 5 (frontend limit)
           if (parsedCollaborators.length > 0) {
             postData.collaborators = parsedCollaborators.map((uid) => ({
@@ -925,18 +929,11 @@ const createPost = [
         }
 
         // Collaborator invite notifications
+        // 2.2.8 item 12: "post" or "mini", one per person, live as well
         if (parsedCollaborators && parsedCollaborators.length > 0) {
-          parsedCollaborators.forEach((cId) => {
-            Notification.create({
-              senderId: userId,
-              receiverId: cId,
-              type: "collaborator_invite",
-              postId: post._id,
-              message: "invited you to collaborate on a post",
-            }).catch((err) =>
-              console.log("⚠️ collab invite notif failed:", cId, err.message),
-            );
-          });
+          sendCollabInvites(post, userId, parsedCollaborators).catch((err) =>
+            console.log("⚠️ collab invite notif failed:", err.message),
+          );
         }
       } catch (e) {
         console.log("⚠️ notification block error:", e.message);
@@ -1184,6 +1181,10 @@ const getPostsByUser = asyncHandler(async (req, res) => {
         select:
           "fullName profilePicture accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       })
+      // 2.2.8 item 11: tags and collaborators on profile posts too (they
+      // came as bare ids, so the profile showed no co-authors and no names)
+      .populate("collaborators.user", "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus")
+      .populate("taggedUsers", "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus")
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -1865,11 +1866,17 @@ const getAllPosts = async (req, res) => {
       })
         .populate({
           path: "post",
-          populate: {
-            path: "user",
-            select:
-              "firstName lastName fullName sadhuName tirthName accountType profilePicture accountStatus username jainAadharStatus",
-          },
+          // 2.2.8 item 11: + business name, collaborators and tags, the same
+          // as the other posts of this feed
+          populate: [
+            {
+              path: "user",
+              select:
+                "firstName lastName fullName sadhuName tirthName businessName accountType profilePicture accountStatus username jainAadharStatus",
+            },
+            { path: "collaborators.user", select: "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus" },
+            { path: "taggedUsers", select: "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus" },
+          ],
         })
         .lean(),
     );
@@ -3508,15 +3515,8 @@ const editPost = asyncHandler(async (req, res) => {
           message: "tagged you in a post",
         }).catch((e) => console.log("tag notif failed:", e.message)),
       );
-      newlyInvited.forEach((uid) =>
-        Notification.create({
-          senderId: me,
-          receiverId: uid,
-          type: "collaborator_invite",
-          postId: post._id,
-          message: "invited you to collaborate on a post",
-        }).catch((e) => console.log("collab notif failed:", e.message)),
-      );
+      // 2.2.8 item 12: "post" or "mini"; a re-invite replaces the old one
+      await sendCollabInvites(post, me, newlyInvited);
     }
 
     try {
@@ -4257,6 +4257,8 @@ const getCollabPostsByUser = asyncHandler(async (req, res) => {
         "collaborators.user",
         "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus",
       )
+      // 2.2.8 item 11: tagged people with names (were bare ids here)
+      .populate("taggedUsers", "firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus")
       .lean();
 
     res.status(200).json({
