@@ -10,6 +10,15 @@ const USER_FIELDS =
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Purane model me ye admin field declare na ho to seedha populate("deletedBy")
+// StrictPopulateError (HTTP 500) deta hai. Isliye model yahin bata rahe hain.
+const adminRef = (path) => ({
+  path,
+  select: "name role",
+  model: "AdminUser",
+  strictPopulate: false,
+});
+
 /* ═══════════════════════════════════════════════════
    GET /api/admin-panel/stories/stats
    ═══════════════════════════════════════════════════ */
@@ -79,7 +88,7 @@ const listStories = asyncHandler(async (req, res) => {
   const [stories, total] = await Promise.all([
     Story.find(query)
       .populate("userId", USER_FIELDS)
-      .populate("deletedBy", "name role")
+      .populate(adminRef("deletedBy"))
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
@@ -155,19 +164,19 @@ const getStoryDetail = asyncHandler(async (req, res) => {
 
   const story = await Story.findById(id)
     .populate("userId", USER_FIELDS)
-    .populate("deletedBy", "name role")
+    .populate(adminRef("deletedBy"))
     .populate("media.views.userId", USER_FIELDS)
     .populate("media.likes.userId", USER_FIELDS)
     .populate("media.comments.userId", USER_FIELDS)
     .populate("media.mentionUsers", USER_FIELDS)
-    .populate("media.deletedBy", "name role")
+    .populate(adminRef("media.deletedBy"))
     .lean();
 
   if (!story) return errorResponse(res, "Story not found", 404);
 
   const reports = await StoryReport.find({ storyId: id })
     .populate("reportedBy", USER_FIELDS)
-    .populate("reviewedBy", "name role")
+    .populate(adminRef("reviewedBy"))
     .sort({ createdAt: -1 })
     .lean();
 
@@ -196,7 +205,8 @@ const deleteStory = asyncHandler(async (req, res) => {
 
   const story = await Story.findById(req.params.id);
   if (!story) return errorResponse(res, "Story not found", 404);
-  if (story.isDeleted) return errorResponse(res, "This story is already deleted", 400);
+  if (story.isDeleted)
+    return errorResponse(res, "This story is already deleted", 400);
 
   story.isDeleted = true;
   story.deletedBy = req.admin._id;
@@ -230,7 +240,8 @@ const deleteSlide = asyncHandler(async (req, res) => {
 
   const slide = story.media.id(slideId);
   if (!slide) return errorResponse(res, "Slide not found", 404);
-  if (slide.isDeleted) return errorResponse(res, "This slide is already removed", 400);
+  if (slide.isDeleted)
+    return errorResponse(res, "This slide is already removed", 400);
 
   slide.isDeleted = true;
   slide.deletedBy = req.admin._id;
@@ -271,7 +282,8 @@ const deleteSlide = asyncHandler(async (req, res) => {
 const restoreStory = asyncHandler(async (req, res) => {
   const story = await Story.findById(req.params.id);
   if (!story) return errorResponse(res, "Story not found", 404);
-  if (!story.isDeleted) return errorResponse(res, "This story is not deleted", 400);
+  if (!story.isDeleted)
+    return errorResponse(res, "This story is not deleted", 400);
 
   story.isDeleted = false;
   story.deletedBy = null;

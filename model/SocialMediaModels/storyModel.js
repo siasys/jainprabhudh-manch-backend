@@ -1,4 +1,4 @@
-const mongoose = require('mongoose');
+const mongoose = require("mongoose");
 
 const storySchema = new mongoose.Schema({
   userId: {
@@ -52,7 +52,11 @@ const storySchema = new mongoose.Schema({
       // ✅ NEW: caption shown under the story
       caption: { type: String, default: "", maxlength: 500 },
       // ✅ NEW: post / mini that was shared to this story (tap -> opens it)
-      sharedPost: { type: mongoose.Schema.Types.ObjectId, ref: "Post", default: null },
+      sharedPost: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Post",
+        default: null,
+      },
       // 2.2.8 item 15: a story item a mentioned person added to their own
       // story ("Reshared from @owner"). Only set on such items. The original
       // audience is kept so the reshare never reaches people the original
@@ -177,10 +181,19 @@ const storySchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  // Admin panel: poori story delete / restore ki jaankari
+  isDeleted: { type: Boolean, default: false },
+  deletedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "AdminUser",
+    default: null,
+  },
+  deletedAt: { type: Date, default: null },
+  deleteReason: { type: String, default: "" },
 });
 
 // ✅ NEW (2.2.0): story ring / archive queries filter by owner + date
 storySchema.index({ userId: 1, createdAt: -1 });
 storySchema.index({ createdAt: 1 });
 
-module.exports = mongoose.model('Story', storySchema);
+module.exports = mongoose.model("Story", storySchema);
