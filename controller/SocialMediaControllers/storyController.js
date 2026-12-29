@@ -15,18 +15,23 @@ const { default: mongoose } = require("mongoose");
 const {
   parseVisibility,
   loadViewerContext,
-  canViewItem,
+  loadPrivateOwnerIds,
+  canViewStoryItem,
 } = require("../../utils/visibility");
 const { mergeStoriesByOwner } = require("../../utils/storyGroups");
 
 // Privacy: a story item shared with chosen people (or followers / close
-// friends) can only be viewed, liked, commented or listed by its audience and
-// its owner. Anyone else gets the same 404 as for a missing item.
+// friends), or any story of a private account (2.2.8 item 17), can only be
+// viewed, liked, commented or listed by its audience and its owner. Anyone
+// else gets the same 404 as for a missing item.
 const viewerMayUseItem = async (story, media, viewerId) => {
-  if ((media?.visibility || "public") === "public") return true;
   const owner = story.userId?._id || story.userId;
   if (String(owner) === String(viewerId)) return true;
-  return canViewItem(media, owner, await loadViewerContext(viewerId));
+  const [ctx, privateOwners] = await Promise.all([
+    loadViewerContext(viewerId),
+    loadPrivateOwnerIds([owner]),
+  ]);
+  return canViewStoryItem(media, story, ctx, privateOwners);
 };
 
 const createStory = asyncHandler(async (req, res) => {
@@ -240,15 +245,17 @@ const createStory = asyncHandler(async (req, res) => {
           ),
         );
         const receivers = [];
+        const privateOwners = await loadPrivateOwnerIds([userId]);
         for (const mentionedId of allMentionedUserIds) {
           if (blockedIds.has(mentionedId)) continue;
           const mediaId = mentionMediaMap.get(mentionedId) || null;
           const item = mediaId ? mediaById.get(String(mediaId)) : null;
           // Privacy: don't notify (and so don't show the story to) someone
-          // the story's audience setting does not include.
-          if (item && (item.visibility || "public") !== "public") {
+          // the story's audience setting, or a private account (item 17),
+          // does not include.
+          if (item) {
             const ctx = await loadViewerContext(mentionedId);
-            if (!canViewItem(item, userId, ctx)) continue;
+            if (!canViewStoryItem(item, savedStory, ctx, privateOwners)) continue;
           }
           receivers.push({ mentionedId, mediaId });
         }
@@ -355,10 +362,17 @@ const getAllStories = asyncHandler(async (req, res) => {
         "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
-      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus");
+      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus")
+      // 2.2.8 item 15: "Reshared from @username" on reshared items
+      .populate("media.resharedFrom.user", "fullName firstName lastName profilePicture accountType businessName sadhuName tirthName username");
 
-    // ✅ NEW: privacy — the logged-in viewer only gets media they may see
-    const viewerCtx = await loadViewerContext(req.user._id);
+    // ✅ NEW: privacy — the logged-in viewer only gets media they may see.
+    // 2.2.8 item 17: a private account's story only for accepted followers
+    // (this list also holds people who follow the viewer).
+    const [viewerCtx, privateOwners] = await Promise.all([
+      loadViewerContext(req.user._id),
+      loadPrivateOwnerIds(stories.map((st) => st.userId)),
+    ]);
 
     // ✅ MEDIA LEVEL 24h FILTER
     const filteredStories = stories
@@ -369,7 +383,7 @@ const getAllStories = asyncHandler(async (req, res) => {
           (mediaItem) =>
             mediaItem.createdAt &&
             new Date(mediaItem.createdAt) >= twentyFourHoursAgo &&
-            canViewItem(mediaItem, story.userId, viewerCtx),
+            canViewStoryItem(mediaItem, story, viewerCtx, privateOwners),
         );
 
         if (filteredMedia.length === 0) return null;
@@ -441,10 +455,16 @@ const getStoriesByUser = asyncHandler(async (req, res) => {
         "profilePicture firstName lastName fullName accountType accountStatus sadhuName tirthName businessName username jainAadharStatus",
       )
       .populate("sanghId", "name sanghImage")
-      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus");
+      .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus")
+      // 2.2.8 item 15: "Reshared from @username" on reshared items
+      .populate("media.resharedFrom.user", "fullName firstName lastName profilePicture accountType businessName sadhuName tirthName username");
 
     // ✅ NEW: privacy — the logged-in viewer only gets media they may see
-    const viewerCtx = await loadViewerContext(req.user._id);
+    // (2.2.8 item 17: also a private account's rule)
+    const [viewerCtx, privateOwners] = await Promise.all([
+      loadViewerContext(req.user._id),
+      loadPrivateOwnerIds([targetUserId]),
+    ]);
 
     // ✅ MEDIA LEVEL FILTER
     const filteredStories = stories
@@ -453,7 +473,7 @@ const getStoriesByUser = asyncHandler(async (req, res) => {
           (mediaItem) =>
             mediaItem.createdAt &&
             new Date(mediaItem.createdAt) >= twentyFourHoursAgo &&
-            canViewItem(mediaItem, story.userId, viewerCtx),
+            canViewStoryItem(mediaItem, story, viewerCtx, privateOwners),
         );
 
         if (filteredMedia.length === 0) return null;
@@ -1229,6 +1249,149 @@ const toggleHideStory = async (req, res) => {
     });
   }
 };
+// 2.2.8 item 15: "Add to your story". A person mentioned in a story item
+// adds that item to their own story, shown as "Reshared from @owner".
+// Checks: the item exists and is not deleted, is under 24 h old, mentions
+// this person, nobody blocked anybody, and this person may see it. The
+// reshare gets the resharer's audience AND keeps the original audience
+// (canViewStoryItem checks both). The owner is notified once.
+const RESHARE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const reshareStoryItem = asyncHandler(async (req, res) => {
+  const me = req.user?._id;
+  const { storyId, mediaId } = req.params;
+  const gone = (msg = "This story is no longer available") =>
+    res.status(404).json({ success: false, message: msg });
+  if (!me) return res.status(401).json({ success: false, message: "Not authorized" });
+  if (!mongoose.Types.ObjectId.isValid(storyId) || !mongoose.Types.ObjectId.isValid(mediaId)) {
+    return gone();
+  }
+
+  const story = await Story.findById(storyId);
+  const item = story ? story.media.id(mediaId) : null;
+  if (!story || !item || item.isDeleted) return gone();
+
+  const ownerId = String(story.userId);
+  if (ownerId === String(me)) {
+    return res.status(400).json({ success: false, message: "This is your own story" });
+  }
+  const mentioned = (item.mentionUsers || []).some((id) => String(id) === String(me));
+  if (!mentioned) {
+    return res.status(403).json({
+      success: false,
+      message: "Only people mentioned in this story can add it to their story",
+    });
+  }
+  const at = new Date(item.createdAt || story.createdAt).getTime();
+  if (!at || Date.now() - at > RESHARE_WINDOW_MS) {
+    return res.status(410).json({ success: false, message: "This story has expired" });
+  }
+  const blocked = await Block.findOne({
+    $or: [
+      { blocker: me, blocked: story.userId },
+      { blocker: story.userId, blocked: me },
+    ],
+  })
+    .select("_id")
+    .lean();
+  if (blocked) return gone();
+  if (!(await viewerMayUseItem(story, item, me))) return gone();
+
+  // already reshared (and still on my story): nothing new, no 2nd notice
+  const since = new Date(Date.now() - RESHARE_WINDOW_MS);
+  const existing = await Story.findOne({
+    userId: me,
+    createdAt: { $gte: since },
+    media: { $elemMatch: { "resharedFrom.media": item._id, isDeleted: { $ne: true } } },
+  })
+    .select("media._id media.resharedFrom media.isDeleted")
+    .lean();
+  if (existing) {
+    const prev = existing.media.find(
+      (m) => !m.isDeleted && m.resharedFrom && String(m.resharedFrom.media) === String(item._id),
+    );
+    return res.status(200).json({
+      success: true,
+      already: true,
+      message: "Already on your story",
+      data: { storyId: existing._id, mediaId: prev?._id || null },
+    });
+  }
+
+  const { visibility, allowedUsers } = parseVisibility(req.body || {});
+  const ownerPrivate = (await loadPrivateOwnerIds([story.userId])).has(ownerId);
+  const origVisibility = item.visibility || "public";
+  const newItem = {
+    url: item.url || "",
+    type: item.type,
+    ...(item.small ? { small: item.small } : {}),
+    ...(item.medium ? { medium: item.medium } : {}),
+    ...(item.large ? { large: item.large } : {}),
+    ...(item.thumbnail ? { thumbnail: item.thumbnail } : {}),
+    text: item.text || "",
+    textStyle: item.textStyle ? item.textStyle.toObject?.() || item.textStyle : {},
+    caption: item.caption || "",
+    ...(item.sharedPost ? { sharedPost: item.sharedPost } : {}),
+    mentionUsers: [], // the original mentions are not sent out again
+    visibility,
+    allowedUsers,
+    resharedFrom: {
+      user: story.userId,
+      story: story._id,
+      media: item._id,
+      visibility: origVisibility,
+      allowedUsers: origVisibility === "only" ? item.allowedUsers || [] : [],
+      ownerPrivate,
+    },
+    createdAt: new Date(),
+  };
+
+  // same "one ring per person" rule as createStory
+  const open = await Story.findOne({
+    userId: me,
+    isSanghStory: false,
+    createdAt: { $gte: since },
+    isHighlighted: { $ne: true },
+  }).sort({ createdAt: -1 });
+  let saved;
+  if (open) {
+    open.media.push(newItem);
+    saved = await open.save();
+  } else {
+    saved = await new Story({ userId: me, isSanghStory: false, media: [newItem] }).save();
+  }
+  const added = saved.media[saved.media.length - 1];
+  await User.findByIdAndUpdate(me, { story: saved._id });
+
+  // tell the owner (push via the model hook + live)
+  try {
+    const n = await Notification.create({
+      senderId: me,
+      receiverId: story.userId,
+      type: "story_reshare",
+      message: "added your story to their story",
+      storyId: saved._id,
+      mediaId: added._id,
+    });
+    try {
+      const { getIo } = require("../../websocket/socket");
+      getIo().to(ownerId).emit("newNotification", n.toObject());
+    } catch (e) {}
+  } catch (e) {
+    console.error("Story reshare notification error:", e.message);
+  }
+
+  return res.status(201).json({
+    success: true,
+    message: "Added to your story",
+    data: {
+      storyId: saved._id,
+      mediaId: added._id,
+      // the original audience narrows who sees it: the app says so
+      audienceLimited: ownerPrivate || origVisibility !== "public",
+    },
+  });
+});
+
 module.exports = {
   createStory,
   getAllStories,
@@ -1248,6 +1411,7 @@ module.exports = {
   getMutedStoryUsers,
   checkMuteStatus,
   toggleHideStory,
+  reshareStoryItem,
 };
 
 // exports.createStory = async (req, res) => {

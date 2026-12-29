@@ -15,7 +15,11 @@ const mongoose = require("mongoose");
 const Highlight = require("../../model/SocialMediaModels/highlightModel");
 const Story = require("../../model/SocialMediaModels/storyModel");
 const { convertS3UrlToCDN } = require("../../utils/s3Utils");
-const { loadViewerContext, canViewItem } = require("../../utils/visibility");
+const {
+  loadViewerContext,
+  loadPrivateOwnerIds,
+  canViewStoryItem,
+} = require("../../utils/visibility");
 
 const ARCHIVE_PAGE_DEFAULT = 60;
 const ARCHIVE_PAGE_MAX = 100;
@@ -73,10 +77,12 @@ const syncHighlightFlags = async (storyIds) => {
 };
 
 /** Same story shape the story viewer uses (see getStoriesByUser). */
-const shapeStory = (story, viewerCtx, isOwner) => {
+const shapeStory = (story, viewerCtx, isOwner, privateOwners) => {
   const media = (story.media || [])
     .filter((m) => !m.isDeleted)
-    .filter((m) => isOwner || canViewItem(m, story.userId, viewerCtx))
+    .filter(
+      (m) => isOwner || canViewStoryItem(m, story, viewerCtx, privateOwners),
+    )
     .map((m) => ({ ...m, url: m.url ? convertS3UrlToCDN(m.url) : m.url }));
   if (!media.length) return null;
   return { ...story, media };
@@ -87,6 +93,8 @@ const loadStories = (filter) =>
     .populate("userId", OWNER_FIELDS)
     .populate("sanghId", "name sanghImage")
     .populate("media.mentionUsers", "fullName profilePicture _id username jainAadharStatus")
+    // 2.2.8 item 15: "Reshared from @username"
+    .populate("media.resharedFrom.user", "fullName firstName lastName profilePicture accountType businessName sadhuName tirthName username")
     .lean();
 
 const firstMediaUrl = (story) => {
@@ -145,6 +153,8 @@ const getUserHighlights = asyncHandler(async (req, res) => {
 
   const isOwner = String(req.user._id) === String(userId);
   const viewerCtx = isOwner ? null : await loadViewerContext(req.user._id);
+  // 2.2.8 item 17: a private account's highlights only for accepted followers
+  const privateOwners = isOwner ? new Set() : await loadPrivateOwnerIds([userId]);
   const allIds = [...new Set(highlights.flatMap((h) => (h.stories || []).map(String)))];
   const stories = await loadStories({ _id: { $in: allIds }, userId });
   const byId = new Map(stories.map((s) => [String(s._id), s]));
@@ -154,7 +164,7 @@ const getUserHighlights = asyncHandler(async (req, res) => {
       const list = (h.stories || [])
         .map((id) => byId.get(String(id)))
         .filter(Boolean)
-        .map((s) => shapeStory(s, viewerCtx, isOwner))
+        .map((s) => shapeStory(s, viewerCtx, isOwner, privateOwners))
         .filter(Boolean);
       return {
         _id: h._id,

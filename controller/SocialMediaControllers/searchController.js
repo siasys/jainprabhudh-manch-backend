@@ -126,21 +126,56 @@ const populatePosts = (query) =>
     .populate("collaborators.user", PEOPLE_FIELDS)
     .populate("taggedUsers", PEOPLE_FIELDS);
 
-const fetchPosts = async (filter, { skip, limit }) => {
+// 2.2.8 item 4: posts page by a cursor ("before" = createdAt_id of the last
+// post the app has), so posts added while someone scrolls neither repeat nor
+// push others out of view. `page` still works for older app versions.
+const parsePostCursor = (raw) => {
+  const s = String(raw || "").trim();
+  const cut = s.lastIndexOf("_");
+  if (cut < 1) return null;
+  const at = new Date(s.slice(0, cut));
+  const id = s.slice(cut + 1);
+  if (Number.isNaN(at.getTime()) || !mongoose.Types.ObjectId.isValid(id)) return null;
+  return { at, id: new mongoose.Types.ObjectId(id) };
+};
+const postCursorOf = (p) =>
+  p && p.createdAt && p._id ? `${new Date(p.createdAt).toISOString()}_${p._id}` : null;
+// before + mediaOnly, added to a post filter
+const postPageExtras = (and, { cursor, mediaOnly }) => {
+  if (cursor) {
+    and.push({
+      $or: [
+        { createdAt: { $lt: cursor.at } },
+        { createdAt: cursor.at, _id: { $lt: cursor.id } },
+      ],
+    });
+  }
+  // Explore grid: only posts with a photo / video (not donations), so a
+  // page is never emptied by the app's own filter
+  if (mediaOnly) and.push({ "media.0": { $exists: true }, postType: { $ne: "donation" } });
+};
+
+const fetchPosts = async (filter, { skip, limit, cursor }) => {
   const rows = await populatePosts(
-    Post.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit + 1),
+    Post.find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(cursor ? 0 : skip)
+      .limit(limit + 1),
   ).lean();
   const { items, hasMore } = pageResult(rows, limit);
   return {
     items: items.filter((p) => p.user && p.user.accountStatus !== "deactivated"),
     hasMore,
+    // from the last row read (before the filter above), so nothing is skipped
+    nextCursor: hasMore ? postCursorOf(items[items.length - 1]) : null,
   };
 };
 
-const searchPostsList = async ({ q, skip, limit, blocked }) => {
+const searchPostsList = async ({ q, skip, limit, blocked, cursor, mediaOnly }) => {
   const rx = buildContainsRegex(q);
   const and = [{ visibility: PUBLIC_MATCH }];
   if (blocked.length) and.push({ user: { $nin: blocked } });
+  postPageExtras(and, { cursor, mediaOnly });
   if (rx) {
     const tag = cleanQuery(q).replace(/^#+/, "");
     const tagRx = tag ? new RegExp(escapeRegex(tag), "i") : rx;
@@ -153,7 +188,7 @@ const searchPostsList = async ({ q, skip, limit, blocked }) => {
       ],
     });
   }
-  return fetchPosts({ $and: and }, { skip, limit });
+  return fetchPosts({ $and: and }, { skip, limit, cursor });
 };
 
 // ───────────────────────── sanghs ─────────────────────────
@@ -425,10 +460,21 @@ const search = asyncHandler(async (req, res) => {
 
     const { page, limit, skip } = parsePaging(req.query);
     const runner = RUNNERS[type];
-    const { items, hasMore } = await runner.run({ q, skip, limit, blocked, accountType });
+    const cursor = type === "posts" ? parsePostCursor(req.query.before) : null;
+    const mediaOnly = type === "posts" && String(req.query.media || "") === "1";
+    const { items, hasMore, nextCursor } = await runner.run({
+      q,
+      skip,
+      limit,
+      blocked,
+      accountType,
+      cursor,
+      mediaOnly,
+    });
     out.page = page;
     out.hasMore = hasMore;
     out[runner.key] = items;
+    if (type === "posts") out.nextCursor = nextCursor || null; // 2.2.8 item 4
     return res.json(out);
   } catch (err) {
     console.error("search failed:", err);
@@ -450,9 +496,11 @@ const locationPosts = asyncHandler(async (req, res) => {
     { $or: [{ "postLocation.city": rx }, { "postLocation.name": rx }] },
   ];
   if (blocked.length) and.push({ user: { $nin: blocked } });
+  const cursor = parsePostCursor(req.query.before); // 2.2.8 item 4
+  postPageExtras(and, { cursor, mediaOnly: false });
   try {
-    const { items, hasMore } = await fetchPosts({ $and: and }, { skip, limit });
-    return res.json({ success: true, page, posts: items, hasMore });
+    const { items, hasMore, nextCursor } = await fetchPosts({ $and: and }, { skip, limit, cursor });
+    return res.json({ success: true, page, posts: items, hasMore, nextCursor });
   } catch (err) {
     console.error("location-posts failed:", err);
     return res.status(500).json({ success: false, message: "Could not load posts" });
@@ -463,5 +511,5 @@ module.exports = {
   search,
   locationPosts,
   // exported for tests / reuse
-  _internal: { blockedIdsFor, publishedNow, mongoose },
+  _internal: { blockedIdsFor, publishedNow, mongoose, parsePostCursor, postCursorOf },
 };

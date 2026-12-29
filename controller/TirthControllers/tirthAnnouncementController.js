@@ -26,6 +26,21 @@ const defaultExpiry = () => {
   return d;
 };
 
+/* Only announcements whose Tirth still exists (a Tirth deleted before the
+   delete removed its announcements left some behind) */
+const keepLiveTirths = async (list) => {
+  const ids = [...new Set(list.map((a) => String(a.tirthId)).filter(Boolean))];
+  if (!ids.length) return [];
+  const live = await Tirth.find({
+    _id: { $in: ids },
+    status: { $ne: "inactive" },
+  })
+    .select("_id")
+    .lean();
+  const ok = new Set(live.map((t) => String(t._id)));
+  return list.filter((a) => ok.has(String(a.tirthId)));
+};
+
 /* ==================================================================
    PUBLIC — home feed
 ================================================================== */
@@ -38,13 +53,23 @@ const getAnnouncementFeed = async (req, res) => {
   try {
     const limit = Math.min(20, Number(req.query.limit) || 10);
 
-    const announcements = await TirthAnnouncement.find({
+    const query = {
       status: "active",
+      isHidden: { $ne: true },
       expiresAt: { $gte: new Date() },
-    })
-      .sort({ isPinned: -1, createdAt: -1 })
-      .limit(limit)
-      .lean();
+    };
+    // read in pages, so announcements of a deleted Tirth do not take places
+    const announcements = [];
+    for (let skip = 0; announcements.length < limit; skip += 50) {
+      const page = await TirthAnnouncement.find(query)
+        .sort({ isPinned: -1, createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(50)
+        .lean();
+      announcements.push(...(await keepLiveTirths(page)));
+      if (page.length < 50) break;
+    }
+    announcements.length = Math.min(announcements.length, limit);
 
     return successResponse(res, {
       announcements: announcements.map((a) => ({
@@ -67,13 +92,16 @@ const getTirthAnnouncements = async (req, res) => {
   try {
     const { tirthId } = req.params;
 
-    const announcements = await TirthAnnouncement.find({
-      tirthId,
-      status: "active",
-      expiresAt: { $gte: new Date() },
-    })
-      .sort({ isPinned: -1, createdAt: -1 })
-      .lean();
+    const announcements = await keepLiveTirths(
+      await TirthAnnouncement.find({
+        tirthId,
+        status: "active",
+        isHidden: { $ne: true },
+        expiresAt: { $gte: new Date() },
+      })
+        .sort({ isPinned: -1, createdAt: -1 })
+        .lean(),
+    );
 
     return successResponse(res, {
       announcements: announcements.map((a) => ({ ...a, id: String(a._id) })),
@@ -229,6 +257,10 @@ const updateAnnouncement = async (req, res) => {
     const { title, message, category, image, eventDate, expiresAt, isPinned } =
       req.body;
 
+    if (req.body.isHidden !== undefined) {
+      announcement.isHidden =
+        req.body.isHidden === true || req.body.isHidden === "true";
+    }
     if (title !== undefined) announcement.title = String(title).trim();
     if (message !== undefined) announcement.message = String(message).trim();
     if (category !== undefined) {

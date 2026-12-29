@@ -168,6 +168,24 @@ const messageSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Message",
     },
+    // 2.2.8 item 18: a reply / comment on a story: which story item it was
+    // about and a small preview of it (utils/storyReply.js). Only on such
+    // messages.
+    storyReply: {
+      type: {
+        _id: false,
+        story: { type: mongoose.Schema.Types.ObjectId, ref: "Story" },
+        media: { type: mongoose.Schema.Types.ObjectId },
+        owner: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+        kind: { type: String, enum: ["reply", "comment"], default: "reply" },
+        text: { type: String, default: "" },
+        mediaType: { type: String, default: "image" },
+        thumbnail: { type: String, default: null },
+        textPreview: { type: String, default: "" },
+        background: { type: String, default: "" },
+      },
+      default: undefined,
+    },
     // 2.2.7: emoji reactions, one per person (messageReactionController.js)
     reactions: {
       type: [

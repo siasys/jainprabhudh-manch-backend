@@ -18,6 +18,7 @@ const {
   getMutedStoryUsers,
   checkMuteStatus,
   toggleHideStory,
+  reshareStoryItem,
 } = require("../../controller/SocialMediaControllers/storyController");
 const {
   createHighlight,
@@ -56,6 +57,8 @@ router.delete("/admin/delete/:storyId", adminDeleteStory);
 
 // ✅ 4. media keyword wale routes (/:storyId/:mediaId se pehle — warna "media" param ban jayega)
 router.post("/:storyId/media/:mediaId/like", toggleStoryMediaLike);
+// 2.2.8 item 15: a mentioned person adds this story item to their story
+router.post("/:storyId/media/:mediaId/reshare", reshareStoryItem);
 router.get("/:storyId/media/:mediaId/likes", getStoryMediaLikes);
 router.post("/:storyId/media/:mediaId/comment", addStoryMediaComment);
 router.get("/:storyId/media/:mediaId/comments", getStoryMediaComments);

@@ -8,6 +8,8 @@
 
 const Post = require("../model/SocialMediaModels/postModel");
 const Notification = require("../model/SocialMediaModels/notificationModel");
+// 2.2.8 item 12: invites say "post" / "mini", one per person, live too
+const { sendCollabInvites } = require("../utils/collabNotify");
 
 const CHECK_INTERVAL_MS = 60 * 1000; // 1 minute
 let intervalHandle = null;
@@ -47,9 +49,21 @@ async function processDuePosts() {
     for (const post of duePosts) {
       try {
         // Publish karo
+        // 2.2.8 item 12: claim the post in one step, so a second server (or
+        // an overlapping run) cannot publish it again and send the
+        // notifications twice. save() also failed on old posts with odd data.
+        const claimed = await Post.updateOne(
+          {
+            _id: post._id,
+            ...(post.status
+              ? { status: post.status }
+              : { status: { $exists: false } }),
+          },
+          { $set: { status: "published" } },
+        );
+        if (!claimed.modifiedCount) continue;
         post.status = "published";
         // scheduledAt ko rakhne me kuch nahi bigadta — history rehti hai
-        await post.save();
 
         // Tag notifications
         if (Array.isArray(post.taggedUsers) && post.taggedUsers.length > 0) {
@@ -75,24 +89,11 @@ async function processDuePosts() {
           Array.isArray(post.collaborators) &&
           post.collaborators.length > 0
         ) {
-          post.collaborators.forEach((c) => {
-            if (!c || !c.user) return;
-            // sirf pending collabs ko notif (accepted/rejected pehle se responded hain)
-            if (c.status && c.status !== "pending") return;
-            Notification.create({
-              senderId: post.user,
-              receiverId: c.user,
-              type: "collaborator_invite",
-              postId: post._id,
-              message: "invited you to collaborate on a post",
-            }).catch((err) =>
-              console.log(
-                "⚠️ [scheduler] collab notif failed:",
-                c.user?.toString(),
-                err.message,
-              ),
-            );
-          });
+          // sirf pending collabs ko notif (accepted/rejected pehle se responded hain)
+          const pending = post.collaborators
+            .filter((c) => c && c.user && (!c.status || c.status === "pending"))
+            .map((c) => c.user);
+          await sendCollabInvites(post, post.user, pending);
         }
 
         console.log(`✅ [postScheduler] published post ${post._id}`);
@@ -129,4 +130,5 @@ function stopPostScheduler() {
   }
 }
 
-module.exports = { startPostScheduler, stopPostScheduler };
+// processDuePosts: exported for the tests (2.2.8)
+module.exports = { startPostScheduler, stopPostScheduler, processDuePosts };

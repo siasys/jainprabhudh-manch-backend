@@ -6,6 +6,55 @@ const expressAsyncHandler = require('express-async-handler');
 const Block = require('../../model/Block User/Block');
 const { recordSignal, WEIGHTS: SIGNAL } = require('../../utils/interest');
 
+// 2.2.8 item 16: the server makes the follow / follow-request notification
+// itself (the app's separate call could be lost). Installed apps still send
+// their own copy to /notification/send; that one is dropped there when this
+// one exists (see notificationController.sendNotification).
+const FOLLOW_TEXT = {
+    pending: 'requested to follow you!',
+    following: 'started following you!',
+};
+
+const emitNotification = (receiverId, notification) => {
+    try {
+        const { getIo } = require('../../websocket/socket');
+        getIo().to(String(receiverId)).emit('newNotification', notification);
+    } catch (e) {
+        // no socket server (tests, scripts): the push and the list still have it
+    }
+};
+
+/** One follow notification per follow: older copies from this person go. */
+const notifyFollow = async (followerId, followingId, followStatus) => {
+    try {
+        await Notification.deleteMany({
+            senderId: followerId,
+            receiverId: followingId,
+            type: 'follow',
+        });
+        const notification = await Notification.create({
+            senderId: followerId,
+            receiverId: followingId,
+            type: 'follow',
+            message: FOLLOW_TEXT[followStatus] || FOLLOW_TEXT.following,
+        });
+        emitNotification(followingId, notification.toObject());
+        return notification;
+    } catch (e) {
+        // the follow itself is saved; a notification error must not undo it
+        console.error('follow notification error:', e.message);
+        return null;
+    }
+};
+
+/** Removes the follow / request notification(s) of this follow. */
+const removeFollowNotifications = (followerId, followingId) =>
+    Notification.deleteMany({
+        senderId: followerId,
+        receiverId: followingId,
+        type: 'follow',
+    });
+
 
 const getBlockedUsersList = async (userId) => {
   const blockRelations = await Block.find({
@@ -60,12 +109,15 @@ const followUser = asyncHandler(async (req, res) => {
     // Recommendation interest: following a creator is a strong signal for their posts.
     recordSignal(followerId, { creatorId: followingId, weight: SIGNAL.follow });
 
+    await notifyFollow(followerId, followingId, followStatus);
+
     res.status(201).json({ message: 'User followed successfully', friendship: newFriendship });
 });
 
 const getFollowRequests = asyncHandler(async (req, res) => {
     const { userId } = req.params;
-    const requests = await Friendship.find({ following: userId, followStatus: 'following' })
+    // 2.2.8: requests are the pending ones (it returned accepted follows)
+    const requests = await Friendship.find({ following: userId, followStatus: 'pending' })
         .populate('follower', 'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus');
     res.json({ success: true, requests });
 });
@@ -98,14 +150,10 @@ const unfollowUser = asyncHandler(async (req, res) => {
         await User.findByIdAndUpdate(followingId, {
             $pull: { friends: followerId }
         });
-        // Follow notification delete
-        const notificationToDelete = await Notification.findOne({
-            senderId: followerId,
-            receiverId: followingId,
-            type: "follow",
-        });
-        if (notificationToDelete) {
-            await Notification.deleteOne({ _id: notificationToDelete._id });
+        // Follow notification delete (2.2.8: every copy, so a cancelled
+        // request leaves no notification behind)
+        const removed = await removeFollowNotifications(followerId, followingId);
+        if (removed.deletedCount > 0) {
             return res.status(200).json({
                 message: "User unfollowed successfully, follow notification removed",
                 followStatus: "unfollow",
@@ -285,13 +333,17 @@ const rejectFollowRequest = expressAsyncHandler(async (req, res) => {
     });
   }
 
-  // Convert followStatus to 'following'
-  existingRequest.followStatus = 'following';
-  await existingRequest.save();
+  // 2.2.8 item 16: a rejected request is removed. Before, it was turned
+  // into 'following', which made the rejected person a follower.
+  await Friendship.deleteOne({ _id: existingRequest._id });
+  await User.findByIdAndUpdate(followerId, { $pull: { friends: followingId } });
+  await User.findByIdAndUpdate(followingId, { $pull: { friends: followerId } });
+  await removeFollowNotifications(followerId, followingId);
 
   res.status(200).json({
     success: true,
-    message: 'Follow request rejected, now marked as following.',
+    message: 'Follow request rejected.',
+    followStatus: 'none',
   });
 });
 module.exports = {

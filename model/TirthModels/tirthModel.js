@@ -42,8 +42,11 @@ const basicSchema = new mongoose.Schema(
 
 const contactSchema = new mongoose.Schema(
   {
-    primary: { type: String, default: "" },
+    primary: { type: String, default: "" }, // "+919876543210" (older: no code)
     secondary: { type: String, default: "" },
+    // Country picked for each number ("India"); empty on older Tirths
+    primaryCountry: { type: String, default: "" },
+    secondaryCountry: { type: String, default: "" },
     email: { type: String, default: "" },
     website: { type: String, default: "" },
   },

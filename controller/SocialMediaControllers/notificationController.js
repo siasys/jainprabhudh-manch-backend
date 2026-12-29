@@ -6,6 +6,13 @@ const Friendship = require("../../model/SocialMediaModels/friendshipModel");
 const Story = require("../../model/SocialMediaModels/storyModel");
 const Post = require("../../model/SocialMediaModels/postModel");
 const mongoose = require("mongoose");
+const {
+  loadViewerContext,
+  loadPrivateOwnerIds,
+  canViewStoryItem,
+} = require("../../utils/visibility");
+// 2.2.8 item 12: collaboration answers say "post" or "mini" and arrive live
+const { sendCollabAnswer } = require("../../utils/collabNotify");
 // Notification Send Karna
 exports.sendNotification = async (req, res) => {
   try {
@@ -16,6 +23,26 @@ exports.sendNotification = async (req, res) => {
         .status(400)
         .json({ success: false, message: "Missing required fields" });
     }
+    // 2.2.8 item 16: the server now makes the follow / request notification
+    // when the follow is saved. Installed apps still send their own copy
+    // right after; while that follow notification exists, the copy is not
+    // saved again (no second row, no second push).
+    if (type === "follow") {
+      const existing = await Notification.findOne({
+        senderId,
+        receiverId,
+        type: "follow",
+      }).lean();
+      if (existing) {
+        return res.status(200).json({
+          success: true,
+          message: "Notification already sent",
+          notification: existing,
+          duplicate: true,
+        });
+      }
+    }
+
     const notification = new Notification({
       senderId,
       receiverId,
@@ -146,7 +173,7 @@ exports.getNotifications = async (req, res) => {
     const [storyDocs, mediaPostDocs, collabPostDocs, followDocs] = await Promise.all([
       storyIds.size
         ? Story.find({ _id: { $in: [...storyIds] } })
-            .select("media")
+            .select("media userId isSanghStory")
             .lean()
             .catch((e) => {
               console.error("Story fetch error:", e);
@@ -165,6 +192,9 @@ exports.getNotifications = async (req, res) => {
       collabPostIds.size
         ? Post.find({ _id: { $in: [...collabPostIds] } })
             .select("collaborators")
+            // 2.2.8 item 12: only the invite status is read; a followers-
+            // only post hid it and the invite showed as "removed"
+            .setOptions({ includeAllVisibility: true })
             .lean()
             .catch((e) => {
               console.error("Collab status fetch error:", e);
@@ -189,6 +219,21 @@ exports.getNotifications = async (req, res) => {
       : null;
 
     const storyMap = new Map(storyDocs.map((s) => [String(s._id), s]));
+    // 2.2.8 item 17: a story the receiver may no longer see (private
+    // account, close friends, chosen people) is not sent with the
+    // notification. Their own stories (likes, comments) always are.
+    const othersStories = storyDocs.filter(
+      (s) => String(s.userId) !== String(userId),
+    );
+    const [storyViewerCtx, storyPrivateOwners] = othersStories.length
+      ? await Promise.all([
+          loadViewerContext(userId),
+          loadPrivateOwnerIds(othersStories.map((s) => s.userId)),
+        ])
+      : [null, new Set()];
+    const mayShowStoryItem = (story, item) =>
+      String(story.userId) === String(userId) ||
+      canViewStoryItem(item, story, storyViewerCtx, storyPrivateOwners);
     const mediaPostMap = new Map(mediaPostDocs.map((p) => [String(p._id), p]));
     const collabPostMap = new Map(
       collabPostDocs.map((p) => [String(p._id), p]),
@@ -203,16 +248,20 @@ exports.getNotifications = async (req, res) => {
 
           if (story) {
             // ✅ Agar mediaId hai to sirf wahi media bhejo
+            const visible = (story.media || []).filter((m) =>
+              mayShowStoryItem(story, m),
+            );
             if (notif.mediaId) {
-              const specificMedia = story.media.find(
+              const specificMedia = visible.find(
                 (m) => m._id.toString() === notif.mediaId.toString(),
               );
-              notif.storyData = {
-                _id: story._id,
-                media: specificMedia ? [specificMedia] : story.media,
-              };
-            } else {
-              notif.storyData = story;
+              const media = specificMedia ? [specificMedia] : visible;
+              if (media.length) {
+                notif.storyData = { _id: story._id, media };
+              }
+            } else if (visible.length) {
+              const { userId: _owner, isSanghStory: _sangh, ...rest } = story;
+              notif.storyData = { ...rest, media: visible };
             }
           }
         } catch (e) {
@@ -373,7 +422,12 @@ exports.respondToCollaboratorInvite = async (req, res) => {
     }
 
     // Post me collaborator entry update karo
-    const post = await Post.findById(notif.postId);
+    // 2.2.8 item 12: an invited person may answer even when the post is for
+    // followers / chosen people only (the privacy filter hid it: "not found")
+    const post = await Post.findById(notif.postId).setOptions({
+      includeAllVisibility: true,
+      includeScheduled: true,
+    });
     if (!post) {
       return res
         .status(404)
@@ -396,28 +450,39 @@ exports.respondToCollaboratorInvite = async (req, res) => {
       });
     }
 
-    collabEntry.status = action === "accept" ? "accepted" : "rejected";
-    collabEntry.respondedAt = new Date();
-    await post.save();
+    // 2.2.8 item 12: only a pending invite can be answered, in one step
+    // (two quick taps or two phones gave the owner two answers before)
+    const newStatus = action === "accept" ? "accepted" : "rejected";
+    const upd = await Post.updateOne(
+      {
+        _id: post._id,
+        collaborators: {
+          $elemMatch: { user: notif.receiverId, status: "pending" },
+        },
+      },
+      {
+        $set: {
+          "collaborators.$.status": newStatus,
+          "collaborators.$.respondedAt": new Date(),
+        },
+      },
+    ).setOptions({ includeScheduled: true, includeAllVisibility: true });
+    if (!upd.modifiedCount) {
+      return res.status(400).json({
+        success: false,
+        message: "This invite was already answered",
+      });
+    }
+    collabEntry.status = newStatus;
 
     // Original poster ko reply notification bhejo (FCM auto via hook)
-    try {
-      await Notification.create({
-        senderId: notif.receiverId, // jisne response diya
-        receiverId: notif.senderId, // original poster
-        type:
-          action === "accept"
-            ? "collaborator_accepted"
-            : "collaborator_rejected",
-        postId: notif.postId,
-        message:
-          action === "accept"
-            ? "accepted your collaboration invite"
-            : "declined your collaboration invite",
-      });
-    } catch (e) {
-      console.log("⚠️ reply notification failed:", e.message);
-    }
+    // 2.2.8 item 12: says "post" or "mini", and arrives live too
+    await sendCollabAnswer(
+      post,
+      notif.receiverId, // jisne response diya
+      post.user || notif.senderId, // original poster
+      action === "accept",
+    );
 
     // Ye invite notification ab actionable nahi rahi — read mark kar do
     notif.isRead = true;

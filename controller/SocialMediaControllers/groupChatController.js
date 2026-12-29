@@ -15,6 +15,8 @@ const User = require("../../model/UserRegistrationModels/userModel");
 const fuzzysort = require("fuzzysort");
 const { containsBadWords } = require("../../utils/filterBadWords");
 const { sendPushToUsers } = require("../../config/firebaseAdmin");
+// 2.2.8 item 9: business / Sadhu / Tirth members by their own name
+const { DISPLAY_NAME_FIELDS, displayNameOf } = require("../../utils/displayName");
 // 1. Create Group Chat
 exports.createGroupChat = async (req, res) => {
   try {
@@ -557,6 +559,9 @@ exports.getAllGroups = async (req, res) => {
         lastMessageTime:
           lastMsg?.createdAt || group.updatedAt || group.createdAt,
         messageCount: unreadCount,
+        // 2.2.8 item 10: same number under the name the app reads first
+        // (it sends no messages here, so the app's own count was always 0)
+        unreadCount,
         groupMessages: [],
       };
     });
@@ -619,7 +624,7 @@ exports.sendGroupMessage = async (req, res) => {
         : null;
     const group = await GroupChat.findById(groupId).populate(
       "groupMembers.user",
-      "firstName lastName fullName profilePicture username jainAadharStatus",
+      `${DISPLAY_NAME_FIELDS} profilePicture username jainAadharStatus`,
     );
     if (!group) {
       return res.status(404).json({ message: "Group not found" });
@@ -719,10 +724,8 @@ exports.sendGroupMessage = async (req, res) => {
           const tSender = tSenderMember
             ? {
                 _id: tSenderMember.user._id,
-                fullName:
-                  `${tSenderMember.user.firstName || ""} ${
-                    tSenderMember.user.lastName || ""
-                  }`.trim() || tSenderMember.user.fullName,
+                fullName: displayNameOf(tSenderMember.user),
+                accountType: tSenderMember.user.accountType,
               }
             : null;
           plainSent.replyTo = {
@@ -740,7 +743,11 @@ exports.sendGroupMessage = async (req, res) => {
         ...plainSent,
         sender: {
           _id: senderInfo.user._id,
-          fullName: `${senderInfo.user.firstName} ${senderInfo.user.lastName}`,
+          fullName: displayNameOf(senderInfo.user),
+          accountType: senderInfo.user.accountType,
+          businessName: senderInfo.user.businessName,
+          sadhuName: senderInfo.user.sadhuName,
+          tirthName: senderInfo.user.tirthName,
           profilePicture: senderInfo.user.profilePicture,
           username: senderInfo.user.username,
           jainAadharStatus: senderInfo.user.jainAadharStatus,
@@ -766,12 +773,7 @@ exports.sendGroupMessage = async (req, res) => {
       const memberIdsForPush = group.groupMembers
         .map((m) => m.user._id.toString())
         .filter((id) => id !== sender.toString());
-      const senderName =
-        `${senderInfo.user.firstName || ""} ${
-          senderInfo.user.lastName || ""
-        }`.trim() ||
-        senderInfo.user.fullName ||
-        "New message";
+      const senderName = displayNameOf(senderInfo.user) || "New message";
       const groupPushBody =
         plainSent.message &&
         plainSent.message !== "Image" &&
@@ -799,7 +801,11 @@ exports.sendGroupMessage = async (req, res) => {
         ...plainSent,
         sender: {
           _id: senderInfo.user._id,
-          fullName: `${senderInfo.user.firstName} ${senderInfo.user.lastName}`,
+          fullName: displayNameOf(senderInfo.user),
+          accountType: senderInfo.user.accountType,
+          businessName: senderInfo.user.businessName,
+          sadhuName: senderInfo.user.sadhuName,
+          tirthName: senderInfo.user.tirthName,
           profilePicture: senderInfo.user.profilePicture,
           username: senderInfo.user.username,
           jainAadharStatus: senderInfo.user.jainAadharStatus,
@@ -901,7 +907,8 @@ exports.getGroupMessages = async (req, res) => {
       .populate("sanghId")
       .populate({
         path: "groupMessages.sender",
-        select: "firstName lastName fullName profilePicture username jainAadharStatus",
+        // 2.2.8 item 9: + account type and its own names (additive)
+        select: `${DISPLAY_NAME_FIELDS} profilePicture username jainAadharStatus`,
       })
       .populate({
         path: "groupMessages.readBy.user",
