@@ -159,8 +159,8 @@ const createBooking = async (req, res) => {
         managers.map((m) =>
           safeNotify({
             userId: m._id,
-            title: "Nayi booking request",
-            message: `${booking.name} ne ${booking.roomTypeName} ke liye booking request bheji hai`,
+            title: "New booking request",
+            message: `${booking.name} sent a booking request for ${booking.roomTypeName}`,
             type: "tirth_booking",
           }),
         ),
@@ -437,8 +437,8 @@ const updateBookingStatus = async (req, res) => {
       title: status === "approved" ? "Booking approved" : "Booking rejected",
       message:
         status === "approved"
-          ? `${booking.tirthName} me aapki booking approve ho gayi hai`
-          : `${booking.tirthName} me aapki booking reject ho gayi hai`,
+          ? `Your booking at ${booking.tirthName} has been approved`
+          : `Your booking at ${booking.tirthName} has been rejected`,
       type: "tirth_booking",
     });
 

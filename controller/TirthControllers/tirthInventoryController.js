@@ -53,7 +53,8 @@ const earliestExpiry = (batches) =>
 const changeStock = async (itemId, change) => {
   for (let i = 0; i < 8; i += 1) {
     const item = await TirthItem.findById(itemId).lean();
-    if (!item || item.status === "deleted") throw httpErr(404, "Item not found");
+    if (!item || item.status === "deleted")
+      throw httpErr(404, "Item not found");
     const out = await change(item);
     const batches = out.batches.filter((b) => Number(b.quantity) > 0);
     const rev = item.stockRev || 0;
@@ -75,7 +76,11 @@ const changeStock = async (itemId, change) => {
       },
     );
     if ((r.matchedCount ?? r.n ?? 0) > 0) {
-      return { before: item, out, item: await TirthItem.findById(itemId).lean() };
+      return {
+        before: item,
+        out,
+        item: await TirthItem.findById(itemId).lean(),
+      };
     }
     // someone else changed it first: wait a little (spread out) and read again
     await new Promise((r) => setTimeout(r, 5 + Math.random() * 25 * (i + 1)));
@@ -406,13 +411,7 @@ const createItem = async (req, res) => {
     if (expiryDate && !doesNotExpire && !expiry) {
       return errorResponse(res, "The expiry date is not valid", 400);
     }
-    if (X.isKitchenGroup(category) && !doesNotExpire && !expiry) {
-      return errorResponse(
-        res,
-        "Please choose the expiry date of this kitchen item, or choose 'Does not expire'. If you do not see these boxes, please update the app.",
-        400,
-      );
-    }
+    // expiry date optional hai
 
     // INV1000 se shuru, har tirth ki apni series
     const count = await TirthItem.countDocuments({ tirthId });
@@ -435,7 +434,13 @@ const createItem = async (req, res) => {
       noExpiry: doesNotExpire,
       batches:
         openingStock > 0
-          ? [{ quantity: openingStock, expiryDate: expiry, receivedAt: new Date() }]
+          ? [
+              {
+                quantity: openingStock,
+                expiryDate: expiry,
+                receivedAt: new Date(),
+              },
+            ]
           : [],
       batchesReady: true,
       note: note || "",
@@ -523,7 +528,8 @@ const updateItem = async (req, res) => {
     }
 
     if (unit !== undefined && UNITS.includes(unit)) set.unit = unit;
-    if (minStock !== undefined) set.minStock = Math.max(0, Number(minStock) || 0);
+    if (minStock !== undefined)
+      set.minStock = Math.max(0, Number(minStock) || 0);
     if (supplier !== undefined) set.supplier = supplier;
     if (supplierPhone !== undefined) set.supplierPhone = supplierPhone;
     if (note !== undefined) set.note = note;
@@ -542,20 +548,7 @@ const updateItem = async (req, res) => {
         return errorResponse(res, "The expiry date is not valid", 400);
       }
     }
-    // the new app sends noExpiry; then a kitchen item needs one of the two
-    if (
-      noExpiry !== undefined &&
-      expiryDate !== undefined &&
-      !doesNotExpire &&
-      !newExpiry &&
-      X.isKitchenGroup(category)
-    ) {
-      return errorResponse(
-        res,
-        "Please choose the expiry date of this kitchen item, or choose 'Does not expire'.",
-        400,
-      );
-    }
+    // expiry date optional hai
     const expiryChanged =
       newExpiry !== undefined &&
       X.dayKey(newExpiry) !== X.dayKey(item.expiryDate);
@@ -588,7 +581,11 @@ const updateItem = async (req, res) => {
 
     return successResponse(res, {
       message: "Item updated successfully",
-      item: withExpiry(await TirthItem.findById(item._id).lean(), null, new Date()),
+      item: withExpiry(
+        await TirthItem.findById(item._id).lean(),
+        null,
+        new Date(),
+      ),
     });
   } catch (error) {
     return errorResponse(res, error.message, 500);
@@ -634,8 +631,7 @@ const deleteItem = async (req, res) => {
 const addMovement = async (req, res) => {
   try {
     const { itemId } = req.params;
-    const { type, quantity, reason, person, note, date, expiryDate } =
-      req.body;
+    const { type, quantity, reason, person, note, date, expiryDate } = req.body;
 
     if (!["in", "out"].includes(type)) {
       return errorResponse(res, "Type 'in' ya 'out' hona chahiye", 400);
@@ -670,14 +666,7 @@ const addMovement = async (req, res) => {
           return errorResponse(res, "The expiry date is not valid", 400);
         }
       }
-      const category = await TirthCategory.findById(item.categoryId).lean();
-      if (!lotExpiry && !item.noExpiry && X.isKitchenGroup(category)) {
-        return errorResponse(
-          res,
-          "Please enter the expiry date of this stock. If you do not see the box, please update the app.",
-          400,
-        );
-      }
+      // expiry date optional hai
     }
 
     let result;

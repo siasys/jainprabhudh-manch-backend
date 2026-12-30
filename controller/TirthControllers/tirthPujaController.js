@@ -449,7 +449,7 @@ const createPujaBooking = async (req, res) => {
           safeNotify({
             userId: m._id,
             title: "New puja booking",
-            message: `${booking.name} ne ${booking.pujaName} ke liye booking bheji hai`,
+            message: `${booking.name} sent a booking request for ${booking.pujaName}`,
             type: "tirth_puja_booking",
           }),
         ),
@@ -665,11 +665,11 @@ const updatePujaBookingStatus = async (req, res) => {
     });
 
     const messages = {
-      approved: `Aapki ${booking.pujaName} booking ${dateText} ${booking.startTime} ke liye confirm ho gayi hai`,
+      approved: `Your ${booking.pujaName} booking for ${dateText} ${booking.startTime} has been confirmed`,
       rejected:
-        `Aapki ${booking.pujaName} booking (${dateText}) sweekar nahi ho payi. ${rejectReason || ""}`.trim(),
-      completed: `${booking.pujaName} sampann hui. ${booking.tirthName} ki or se dhanyavaad.`,
-      cancelled: `Aapki ${booking.pujaName} booking (${dateText}) cancel kar di gayi hai`,
+        `Your ${booking.pujaName} booking (${dateText}) could not be accepted. ${rejectReason || ""}`.trim(),
+      completed: `${booking.pujaName} has been completed. Thank you from ${booking.tirthName}.`,
+      cancelled: `Your ${booking.pujaName} booking (${dateText}) has been cancelled`,
     };
 
     // series me kai bookings hain to message me bata do

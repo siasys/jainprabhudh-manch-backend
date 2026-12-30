@@ -32,7 +32,13 @@ const getTirthStats = asyncHandler(async (req, res) => {
 
   return successResponse(
     res,
-    { pending, approved, rejected, newThisWeek, oldestPendingDays: waitingDays },
+    {
+      pending,
+      approved,
+      rejected,
+      newThisWeek,
+      oldestPendingDays: waitingDays,
+    },
     "OK",
   );
 });
@@ -221,8 +227,8 @@ const reviewTirth = asyncHandler(async (req, res) => {
     /* ---- app me notification ---- */
     const message =
       status === "approved"
-        ? `🎉 ${tirthName} ki profile approve ho gayi hai. Ab aap ise manage kar sakte hain.`
-        : `${tirthName} ki application reject ho gayi hai. ${remarks}`.trim();
+        ? `🎉 ${tirthName} has been approved. You can now manage it.`
+        : `The application for ${tirthName} was rejected. ${remarks}`.trim();
 
     try {
       const Notification = mongoose.model("Notification");
@@ -245,7 +251,8 @@ const reviewTirth = asyncHandler(async (req, res) => {
         body: message,
         data: {
           type: "notification",
-          notifType: status === "approved" ? "tirth_approved" : "tirth_rejected",
+          notifType:
+            status === "approved" ? "tirth_approved" : "tirth_rejected",
           tirthId: String(tirth._id),
         },
       });
