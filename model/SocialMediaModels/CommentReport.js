@@ -50,4 +50,7 @@ const commentReportSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+// 2.2.5 indexes (31 Dec): duplicate check + delete comment removes its reports.
+commentReportSchema.index({ commentId: 1, reportedBy: 1 }, { name: "commentId_1_reportedBy_1" });
+
 module.exports = mongoose.model('CommentReport', commentReportSchema);

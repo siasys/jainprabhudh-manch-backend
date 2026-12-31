@@ -35,6 +35,9 @@ const RojgarRecruiteeSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// 2.2.5 indexes (31 Dec): load one person's recruitee profile.
+RojgarRecruiteeSchema.index({ user: 1 }, { name: "user_1" });
+
 const RojgarRecruitee = mongoose.model('RojgarRecruitee', RojgarRecruiteeSchema);
 
 module.exports = RojgarRecruitee;

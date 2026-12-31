@@ -564,6 +564,9 @@ userSchema.index(
   { username: 1 },
   { unique: true, sparse: true, name: "username_1" },
 );
+// 2.2.5 indexes (31 Dec): these two ran over every user on each feed / story load.
+userSchema.index({ closeFriends: 1 }, { name: "closeFriends_1" }); // who has me as a close friend
+userSchema.index({ hiddenStoriesFrom: 1 }, { name: "hiddenStoriesFrom_1" }); // who hid stories from me
 
 userSchema.methods.incrementLoginAttempts = async function () {
   this.loginAttempts += 1;

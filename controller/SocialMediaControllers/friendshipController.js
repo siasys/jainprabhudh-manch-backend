@@ -178,11 +178,15 @@ const getFollowers = asyncHandler(async (req, res) => {
     // ⭐ Blocked users list (both directions)
     const blockedUsers = await getBlockedUsersList(userId);
 
+    // 31 Dec (faster lists): only the fields the list needs, as plain
+    // objects (lean) instead of full Mongoose documents
     const followers = await Friendship.find({ following: userId })
+      .select('follower followStatus')
       .populate(
         'follower',
         'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus'
-      );
+      )
+      .lean();
 
     // ⭐ Filter users who are blocked OR who blocked you
     const filteredFollowers = followers.filter(f => {
@@ -235,11 +239,15 @@ const getFollowing = asyncHandler(async (req, res) => {
   try {
     const blockedUsers = await getBlockedUsersList(userId);
 
+    // 31 Dec (faster lists): only the fields the list needs, as plain
+    // objects (lean) instead of full Mongoose documents
     const following = await Friendship.find({ follower: userId })
+      .select('following followStatus')
       .populate(
         'following',
         'firstName lastName fullName profilePicture accountType businessName sadhuName tirthName username jainAadharStatus'
-      );
+      )
+      .lean();
 
     const validFollowing = following.filter(f => f.following);
 

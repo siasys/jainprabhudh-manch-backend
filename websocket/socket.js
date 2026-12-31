@@ -2,6 +2,7 @@ const socketIo = require("socket.io");
 const jwt = require("jsonwebtoken");
 const User = require("../model/UserRegistrationModels/userModel");
 const { Message } = require("../model/SocialMediaModels/messageModel");
+const { presenceOf, savedLastSeenFor } = require("../utils/presence");
 
 let io;
 const userSockets = new Map();
@@ -123,7 +124,11 @@ const initializeWebSocket = (server) => {
         const ids = cleanIds(payload && payload.userIds);
         if (!ids.length) return;
         ids.forEach((id) => socket.join(presenceRoom(id)));
-        const unknown = ids.filter((id) => !userStatus.has(id));
+        // 31 Dec: also read the saved time for people this server has no
+        // leave time for (see utils/presence.js)
+        const unknown = ids.filter(
+          (id) => !userStatus.has(id) || !userStatus.get(id).lastSeen,
+        );
         const fromDb = new Map();
         if (unknown.length) {
           const docs = await User.find({ _id: { $in: unknown } })
@@ -132,14 +137,14 @@ const initializeWebSocket = (server) => {
           docs.forEach((d) => fromDb.set(String(d._id), d.lastSeen || null));
         }
         socket.emit("presenceSnapshot", {
-          users: ids.map((id) => {
-            const online = (userConnections.get(id)?.size || 0) > 0;
-            if (userStatus.has(id)) {
-              const st = userStatus.get(id);
-              return { userId: id, status: online ? "online" : st.status, lastSeen: st.lastSeen };
-            }
-            return { userId: id, status: online ? "online" : "offline", lastSeen: fromDb.get(id) || null };
-          }),
+          users: ids.map((id) => ({
+            userId: id,
+            ...presenceOf({
+              connected: (userConnections.get(id)?.size || 0) > 0,
+              memory: userStatus.get(id),
+              savedLastSeen: fromDb.get(id),
+            }),
+          })),
         });
       } catch (err) {
         console.error("watchPresence failed:", err.message);
@@ -398,7 +403,8 @@ const updateUserStatus = async (userId, status) => {
       userId,
       {
         status: statusObj.status,
-        lastSeen: statusObj.lastSeen,
+        // 31 Dec: never empty (utils/presence.js savedLastSeenFor)
+        lastSeen: savedLastSeenFor(statusObj),
       },
       { new: true },
     );

@@ -451,3 +451,35 @@ test("profile schema keeps every field applyToProfile writes", () => {
   const doc = new GameProfile({ user: new mongoose.Types.ObjectId(), ...p });
   assert.equal(doc.weekPlayed, 1);
 });
+
+// 31 Dec 2026: Number Path ("zip") and Arrow Exit ("arrow") are accepted;
+// Starlink Trail left the app's hub but its results still count; the
+// profile lists the game ids so the app knows what it may send.
+test("2.2.5: zip and arrow results are saved; starlink still counts; profile lists the games", async () => {
+  const uid = id();
+  const res = await call(ctrl.submitResults, {
+    user: { _id: uid },
+    body: {
+      results: [
+        result({ id: "z1", game: "zip", level: 3, score: 250, won: true, difficulty: "5x5" }),
+        result({ id: "a1", game: "arrow", level: 2, score: 80, won: false, difficulty: "5x5" }),
+        result({ id: "s1", game: "starlink", level: 1, score: 30, won: false, difficulty: "N12" }),
+        result({ id: "z2", game: "zip", level: 1, score: 301, won: true }),
+      ],
+    },
+  });
+  assert.equal(res.code, 200);
+  assert.deepEqual(res.body.rejected.map((r) => [r.id, r.reason]), [["z2", "bad score"]]);
+  assert.equal(res.body.profile.perGame.zip.unlockedLevel, 4);
+  assert.equal(res.body.profile.perGame.arrow.played, 1);
+  assert.equal(res.body.profile.perGame.starlink.played, 1);
+  assert.equal(res.body.profile.points, 250 + g.winBonusFor("zip", 3) + 80 + 30);
+  for (const k of ["inkslash", "starlink", "pulse", "chroma", "xox", "jaingyan", "zip", "arrow"]) {
+    assert.ok(res.body.profile.games.includes(k), k);
+  }
+  const me = await call(ctrl.getMyProfile, { user: { _id: id() } });
+  assert.ok(me.body.profile.games.includes("zip"));
+  const board = await call(ctrl.getLeaderboard, { user: { _id: uid }, query: { period: "all", game: "arrow" } });
+  assert.equal(board.code, 200);
+  assert.equal(board.body.game, "arrow");
+});

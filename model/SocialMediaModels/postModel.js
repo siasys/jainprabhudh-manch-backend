@@ -366,6 +366,12 @@ postSchema.pre(/^find/, function (next) {
 // request only returns posts that viewer may see. No request context (cron,
 // scripts) → no filter. Bypass: .setOptions({ includeAllVisibility: true })
 postSchema.index({ visibility: 1, user: 1 });
+// 2.2.5 indexes (31 Dec): queries that read every post without them.
+// Names match createFeedIndexes.js / scripts/createMissingIndexes.js.
+postSchema.index({ likes: 1 }, { name: "feed_likes" }); // feed + Minis: posts I liked
+postSchema.index({ "comments._id": 1 }, { name: "comments._id_1" }); // reply / list replies of a comment
+postSchema.index({ "collaborators.user": 1 }, { name: "collaborators.user_1" }); // profile: collab posts
+postSchema.index({ scheduledAt: 1 }, { name: "scheduledAt_1" }); // scheduler, every minute
 postSchema.pre(/^find/, async function () {
   const opts = this.options || (this.getOptions && this.getOptions()) || {};
   if (opts.includeAllVisibility) return;

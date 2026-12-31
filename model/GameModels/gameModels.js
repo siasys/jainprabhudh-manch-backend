@@ -21,6 +21,8 @@ const gameProfileSchema = new mongoose.Schema(
 gameProfileSchema.index({ points: -1, updatedAt: 1 });
 gameProfileSchema.index({ weekKey: 1, weekPoints: -1, updatedAt: 1 });
 gameProfileSchema.index({ weekKey: 1, weekPlayed: -1 });
+// 2.2.5 indexes (31 Dec): all-time "most active players" board.
+gameProfileSchema.index({ gamesPlayed: -1, updatedAt: 1 }, { name: "gamesPlayed_-1_updatedAt_1" });
 
 const gameResultSchema = new mongoose.Schema(
   {

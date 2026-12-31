@@ -108,7 +108,10 @@ const toBool = (v, def = false) => {
  * `form` me sirf wahi parts do jinhe check karna hai.
  */
 const requireComplete = (form) => {
-  const missing = findTirthErrors(form);
+  // Google Map link optional hai
+  const missing = findTirthErrors(form).filter(
+    (e) => !/map link\) is required/i.test(e.msg),
+  );
   if (!missing.length) return;
   const shown = missing.slice(0, 5).map((e) => e.msg);
   if (missing.length > 5) shown.push(`${missing.length - 5} more`);
@@ -344,9 +347,7 @@ const submitTirthApplication = async (req, res) => {
       basic: payload.basic || {},
       contact: payload.contact || {},
       address: payload.address || {},
-      nearbyInfo: payload.nearbyInfo || {},
-      team: payload.team || {},
-      photoCount: photos.length,
+      // nearbyInfo, team aur photos optional hain
     });
 
     // one saved format for the Tirth numbers: +<code><number>
@@ -485,12 +486,9 @@ const updateTirthDetails = async (req, res) => {
     // sirf jo parts bheje gaye wahi check (Property Info jaisi chhoti save chale)
     // — purani photos storage se hatane se PEHLE
     const check = { country: tirth.address?.country };
-    ["basic", "contact", "address", "nearbyInfo", "team"].forEach((k) => {
+    ["basic", "contact", "address"].forEach((k) => {
       if (payload[k]) check[k] = tirth[k]?.toObject?.() || tirth[k];
     });
-    if (Array.isArray(kept)) {
-      check.photoCount = kept.length + (req.files?.tirthPhoto?.length || 0);
-    }
     requireComplete(check);
 
     // one saved format for the Tirth numbers: +<code><number>
@@ -796,7 +794,10 @@ const getPendingApplications = async (req, res) => {
       status: { $ne: "inactive" },
     };
     if (sangh?.location?.city) {
-      filter["address.city"] = new RegExp(`^${escapeRx(sangh.location.city)}$`, "i");
+      filter["address.city"] = new RegExp(
+        `^${escapeRx(sangh.location.city)}$`,
+        "i",
+      );
     }
 
     const applications = await Tirth.find(filter)

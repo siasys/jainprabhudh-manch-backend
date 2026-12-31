@@ -66,9 +66,19 @@ const getMatrimonialStats = asyncHandler(async (req, res) => {
   );
 });
 
+// Marital status filter
+const MARITAL_FIELD = "marriageInfo.marriageType";
+const MARITAL_FILTERS = {
+  single: {
+    [MARITAL_FIELD]: /^\s*(single|unmarried|never[\s_-]*married)\s*$/i,
+  },
+  divorced: { [MARITAL_FIELD]: /^\s*divorce/i },
+  widowed: { [MARITAL_FIELD]: /^\s*widow/i }, // Widow, Widower, Widowed
+};
+
 /* ═══════════════════════════════════════════════════
    GET /api/admin-panel/matrimonial
-   Query: status, gender, payment, search, page, limit
+   Query: status, gender, marital, payment, search, page, limit
    ═══════════════════════════════════════════════════ */
 const listProfiles = asyncHandler(async (req, res) => {
   const page = Math.max(1, parseInt(req.query.page) || 1);
@@ -76,6 +86,7 @@ const listProfiles = asyncHandler(async (req, res) => {
   const {
     status = "",
     gender = "",
+    marital = "",
     payment = "",
     search = "",
     sortBy = "recent",
@@ -98,6 +109,9 @@ const listProfiles = asyncHandler(async (req, res) => {
 
   if (gender) query.gender = { $regex: `^${gender}$`, $options: "i" };
   if (payment) query["membershipInfo.paymentStatus"] = payment;
+  if (Object.hasOwn(MARITAL_FILTERS, marital)) {
+    query.$and = [MARITAL_FILTERS[marital]]; // $or neeche search use karta hai
+  }
 
   if (search.trim()) {
     const rx = new RegExp(search.trim(), "i");
@@ -165,7 +179,12 @@ const getProfileDetail = asyncHandler(async (req, res) => {
 
   const profile = await VyavahikBiodata.findById(id)
     .populate("userId", USER_FIELDS)
-    .populate("hiddenBy", "name role")
+    .populate({
+      path: "hiddenBy",
+      select: "name role",
+      model: "AdminUser",
+      strictPopulate: false,
+    })
     .select("-likedProfiles -interestsSent -interestsReceived") // private to users
     .lean();
 
@@ -240,8 +259,8 @@ const toggleVisibility = asyncHandler(async (req, res) => {
     action === "hide"
       ? "Profile hidden"
       : profile.isVisible
-      ? "Profile is visible again"
-      : "Unhidden, but the membership has expired so it stays off the feed",
+        ? "Profile is visible again"
+        : "Unhidden, but the membership has expired so it stays off the feed",
   );
 });
 
@@ -269,7 +288,9 @@ const updateMembership = asyncHandler(async (req, res) => {
     // otherwise from today
     const current = profile.membershipInfo.validityDate;
     const base =
-      current && new Date(current) > new Date() ? new Date(current) : new Date();
+      current && new Date(current) > new Date()
+        ? new Date(current)
+        : new Date();
     base.setMonth(base.getMonth() + n);
 
     profile.membershipInfo.validityDate = base;

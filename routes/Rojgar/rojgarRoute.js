@@ -175,6 +175,23 @@ router.post(
   authMiddleware,
   consultant.releasePayment,
 );
+// NEW (31 Dec): missed / failed call — keep the payment (call again free after 10 min),
+// reschedule it (already paid), or a free call for the rest of a call that got cut off
+router.post(
+  "/consultants/pay/:paymentId/hold",
+  authMiddleware,
+  consultant.holdPayment,
+);
+router.post(
+  "/consultants/pay/:paymentId/reschedule",
+  authMiddleware,
+  consultant.reschedulePayment,
+);
+router.post(
+  "/consultants/pay/:paymentId/makeup",
+  authMiddleware,
+  consultant.makeupCall,
+);
 router.post(
   "/consultants/:id/pay/order",
   authMiddleware,
