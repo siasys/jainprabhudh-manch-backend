@@ -29,6 +29,14 @@ const {
   REFUND_WINDOW_DAYS, // NEW
   REFUND_WAIT_HOURS, // NEW
   REVIEW_WINDOW_DAYS, // NEW
+  // NEW (31 Dec): missed / failed call — payment kept (call again free, reschedule, refund)
+  returnPayment,
+  holdForRetry,
+  pushEvent,
+  notifyUser,
+  indiaTime,
+  RETRY_WAIT_MINUTES,
+  RETRY_HOLD_HOURS,
 } = require("../../utils/consultantPayments");
 // NEW (25 Dec): refund requests — user asks, admin accepts / rejects, refund to original mode
 const refunds = require("../../utils/consultantRefunds");
@@ -472,6 +480,26 @@ exports.deleteMyConsultant = async (req, res) => {
     ]);
     await doc.deleteOne();
 
+    // NEW (31 Dec): calls kept for users (missed / rescheduled) with this consultant cannot happen now
+    ConsultantPayment.find({
+      consultant: doc._id,
+      kind: "call",
+      status: "paid",
+      startedAt: null,
+    })
+      .select("_id")
+      .lean()
+      .then((list) =>
+        Promise.all(
+          list.map((p) =>
+            returnPayment(p._id, "Consultant removed their card").catch(
+              () => null,
+            ),
+          ),
+        ),
+      )
+      .catch(() => {});
+
     upcoming.forEach((bk) =>
       notify({
         senderId: req.userId,
@@ -487,6 +515,175 @@ exports.deleteMyConsultant = async (req, res) => {
   } catch (error) {
     serverError(res, "Delete Consultant Error", error);
   }
+};
+
+// ================= NEW (31 Dec): CALL LOG (user side) =================
+// Every paid call of the user with what happened: paid, not answered, failed, called again,
+// rescheduled, connected, extended, completed, refund asked / accepted / sent.
+const REFUND_STATE = {
+  pending: "refund_requested",
+  processing: "refund_accepted",
+  refund_failed: "refund_accepted",
+  refunded: "refunded",
+  rejected: "refund_rejected",
+};
+const talkText = (sec) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  return m ? `${m} min${s % 60 ? ` ${s % 60} sec` : ""}` : `${s} sec`;
+};
+const callLogItem = (p, r, exts) => {
+  const booking =
+    p.booking && typeof p.booking === "object" ? p.booking : null;
+  const session =
+    p.session && typeof p.session === "object" ? p.session : null;
+  let state;
+  if (r) state = REFUND_STATE[r.status] || "refund_requested";
+  else if (p.status === "paid" && p.kind === "call")
+    state =
+      booking?.status === "confirmed" && booking.rescheduled
+        ? "rescheduled"
+        : "held";
+  else if (p.status === "used")
+    state = p.startedAt ? (session ? "completed" : "connected") : "calling";
+  else if (p.status === "not_connected") state = "not_connected";
+  else if (["refunding", "refunded"].includes(p.status)) state = "refunded";
+  else if (p.status === "refund_failed") state = "refund_accepted";
+  else state = p.status;
+
+  const events = [
+    {
+      kind: p.kind === "extension" ? "extension_paid" : "paid",
+      at: p.createdAt,
+      note: `₹${p.amount}`,
+    },
+  ];
+  (p.events || []).forEach((e) =>
+    events.push({ kind: e.kind, at: e.at, note: e.note || "" }),
+  );
+  if (p.startedAt)
+    events.push({ kind: "connected", at: p.startedAt, note: "" });
+  exts.forEach((x) =>
+    events.push({
+      kind: "extended",
+      at: x.usedAt || x.updatedAt,
+      note: `+${x.minutes} min · ₹${x.amount}`,
+    }),
+  );
+  if (session && p.startedAt)
+    events.push({
+      kind: "completed",
+      at: session.createdAt,
+      note: `Talked ${talkText(session.usedSeconds)}`,
+    });
+  if (p.failedAt)
+    events.push({
+      kind: "not_connected",
+      at: p.failedAt,
+      note: p.refundReason || "",
+    });
+  if (r) {
+    events.push({ kind: "refund_asked", at: r.createdAt, note: "" });
+    if (r.reviewedAt)
+      events.push({
+        kind: r.status === "rejected" ? "refund_rejected" : "refund_accepted",
+        at: r.reviewedAt,
+        note: r.status === "rejected" ? r.adminNote || "" : "",
+      });
+    if (r.refundedAt)
+      events.push({
+        kind: "refund_sent",
+        at: r.refundedAt,
+        note: `₹${refunds.toRupees(r.approvedAmount || r.amount)}`,
+      });
+    if (r.processedAt)
+      events.push({ kind: "refund_done", at: r.processedAt, note: "" });
+  } else if (p.refundedAt)
+    events.push({ kind: "refund_sent", at: p.refundedAt, note: `₹${p.amount}` });
+  events.sort((a, b) => new Date(a.at) - new Date(b.at));
+
+  const consultant =
+    p.consultant && typeof p.consultant === "object" ? p.consultant : null;
+  return {
+    paymentId: String(p._id),
+    kind: p.kind,
+    consultantId: consultant?._id ? String(consultant._id) : String(p.consultant || ""),
+    consultantName: consultant?.name || "Consultant",
+    consultantActive: !!consultant?.active,
+    packageId: p.packageId || "",
+    packageLabel: p.packageLabel || "",
+    minutes: p.minutes,
+    price: p.price,
+    amount: p.amount,
+    method: p.method || "",
+    methodLabel: refunds.methodLabel(p.method),
+    paidAt: p.createdAt,
+    makeupOf: p.makeupOf ? String(p.makeupOf) : "",
+    state,
+    retryAfter: p.retryAfter || null,
+    holdUntil: p.holdUntil || null,
+    booking:
+      booking && booking.status === "confirmed"
+        ? {
+            id: String(booking._id),
+            dateKey: booking.dateKey,
+            time: booking.time,
+            rescheduled: !!booking.rescheduled,
+          }
+        : null,
+    sessionId: session?._id ? String(session._id) : "",
+    usedSeconds: session?.usedSeconds || 0,
+    extendedMinutes: exts.reduce((t, x) => t + (x.minutes || 0), 0),
+    extraPaid: exts.reduce((t, x) => t + (x.amount || 0), 0),
+    refund: r
+      ? {
+          id: String(r._id),
+          status: r.status,
+          amount: refunds.toRupees(r.amount),
+          approvedAmount: r.approvedAmount ? refunds.toRupees(r.approvedAmount) : 0,
+        }
+      : null,
+    events: events.slice(-20),
+  };
+};
+const callLogOf = async (me) => {
+  const pays = await ConsultantPayment.find({
+    user: me,
+    status: { $nin: ["created", "failed"] },
+  })
+    .sort({ createdAt: -1 })
+    .limit(60)
+    .populate("consultant", "name active")
+    .populate("session", "usedSeconds extendedSeconds createdAt")
+    .populate("booking", "dateKey time status rescheduled")
+    .lean();
+  if (!pays.length) return [];
+  const reqs = await ConsultantRefundRequest.find({
+    payment: { $in: pays.map((p) => p._id) },
+  }).lean();
+  const reqBy = new Map(reqs.map((r) => [String(r.payment), r]));
+  const callRooms = new Set(
+    pays.filter((p) => p.kind === "call" && p.room).map((p) => p.room),
+  );
+  const extsBy = new Map();
+  pays
+    .filter(
+      (p) => p.kind === "extension" && p.status === "used" && callRooms.has(p.room),
+    )
+    .forEach((x) => extsBy.set(x.room, [...(extsBy.get(x.room) || []), x]));
+  return pays
+    .filter(
+      (p) =>
+        !(p.kind === "extension" && p.status === "used" && callRooms.has(p.room)),
+    )
+    .map((p) =>
+      callLogItem(
+        p,
+        reqBy.get(String(p._id)),
+        p.kind === "call" && p.room ? extsBy.get(p.room) || [] : [],
+      ),
+    )
+    .slice(0, 40);
 };
 
 // ================= MY ACTIVITY =================
@@ -540,10 +737,29 @@ exports.getMyActivity = async (req, res) => {
         : [],
     ]);
     const agg = receivedAgg[0] || {};
+    // NEW (31 Dec): call log + "already paid" bookings (rescheduled, or a missed booked call)
+    const callLog = isId(me) ? await callLogOf(me).catch(() => []) : [];
+    const keptByBooking = new Map();
+    const keptIds = new Set();
+    callLog
+      .filter((x) => ["held", "rescheduled"].includes(x.state))
+      .forEach((x) => {
+        keptIds.add(x.paymentId);
+        if (x.booking) keptByBooking.set(x.booking.id, x.paymentId);
+      });
     res.status(200).json({
       success: true,
       favourites: favs.map((f) => String(f.consultant)),
-      bookings,
+      bookings: bookings.map((b) => ({
+        ...b,
+        paidPaymentId:
+          (b.payment && keptIds.has(String(b.payment)) ? String(b.payment) : "") ||
+          keptByBooking.get(String(b._id)) ||
+          "",
+      })),
+      callLog, // NEW (31 Dec)
+      serverTime: new Date(), // NEW (31 Dec): call-again countdown uses the server clock
+      retryWaitMinutes: RETRY_WAIT_MINUTES(),
       incomingBookings,
       sessions,
       // NEW: Call history (consultant side) — purane fields waise hi
@@ -684,6 +900,32 @@ exports.updateBooking = async (req, res) => {
     if (cancelling) bk.status = "cancelled";
     await bk.save();
 
+    // NEW (31 Dec): an already paid booking (reschedule) — money stays with the user
+    let kept = null;
+    if (cancelling) {
+      kept = await ConsultantPayment.findOneAndUpdate(
+        {
+          user: bk.user,
+          kind: "call",
+          status: "paid",
+          startedAt: null,
+          $or: [{ _id: bk.payment || null }, { booking: bk._id }],
+        },
+        {
+          $set: {
+            booking: null,
+            holdUntil: new Date(Date.now() + RETRY_HOLD_HOURS() * 3600000),
+          },
+          ...pushEvent(
+            "booking_cancelled",
+            isCustomer ? "You cancelled" : "Consultant cancelled",
+          ),
+        },
+        { new: true },
+      )
+        .lean()
+        .catch(() => null);
+    }
     if (cancelling) {
       emitTo(
         isCustomer ? bk.consultantUser : bk.user,
@@ -697,7 +939,11 @@ exports.updateBooking = async (req, res) => {
         senderId: req.userId,
         receiverId: isCustomer ? bk.consultantUser : bk.user,
         type: "consultant_booking",
-        message: `Booking on ${bk.dateKey} at ${bk.time} was cancelled.`,
+        message:
+          `Booking on ${bk.dateKey} at ${bk.time} was cancelled.` +
+          (kept && !isCustomer
+            ? ` Your ₹${kept.amount} is safe. You can call again without paying, reschedule, or ask for a refund in Employment > Consultants > My sessions.`
+            : ""),
       });
     }
     res.status(200).json({
@@ -811,6 +1057,8 @@ exports.recordSession = async (req, res) => {
             platformFee: paidFee,
             paymentStatus: "paid",
             payment: paid._id,
+            // NEW (31 Dec): free call for the rest of a cut-off call has fewer minutes than the package
+            ...(paid.makeupOf ? { minutes: paid.minutes || pkg.minutes } : {}),
           }
         : {}),
     });
@@ -826,6 +1074,28 @@ exports.recordSession = async (req, res) => {
           },
         },
       );
+      // NEW (31 Dec): an already paid booking (reschedule / missed booked call) is done now
+      if (paid.booking && !booking)
+        await ConsultantBooking.updateOne(
+          { _id: paid.booking, user: req.userId, status: "confirmed" },
+          { status: "completed" },
+        ).catch(() => {});
+      // NEW (31 Dec): call log in the user's Notifications
+      if (usedSeconds > 0) {
+        const paidMin = Math.round(
+          ((Number(paid.minutes) || pkg.minutes) * 60 + extendedSeconds) / 60,
+        );
+        notifyUser(
+          req.userId,
+          `Your video call with ${c.name} ended. You talked ${talkText(usedSeconds)} of ${paidMin} min.` +
+            (paidPrice > 0
+              ? ` Paid ₹${paidPrice}.`
+              : paid.makeupOf
+                ? " No payment (remaining time of your earlier call)."
+                : ""),
+          c.user,
+        );
+      }
     }
 
     if (kind === "call" && usedSeconds > 0) {
@@ -948,6 +1218,13 @@ exports.createCallRequest = async (req, res) => {
         return fail(res, 402, "Please complete the payment to start the call.");
       if (Number(payment.minutes) !== Number(room.minutes))
         return fail(res, 400, "This payment does not match the call time.");
+      // NEW (31 Dec): missed call — call again without paying only after the 10 min wait
+      if (payment.retryAfter && +new Date(payment.retryAfter) > Date.now())
+        return fail(
+          res,
+          409,
+          `You can call again from ${indiaTime(payment.retryAfter)}. No payment is needed.`,
+        );
     }
 
     const pkg = CALL_PACKAGES.find((p) => p.id === req.body?.packageId);
@@ -1012,7 +1289,11 @@ exports.createCallRequest = async (req, res) => {
             room: roomId,
             callRequest: request._id,
             usedAt: new Date(),
+            // NEW (31 Dec): a kept call is being used now (if this one is missed, it is kept again)
+            holdUntil: null,
+            retryAfter: null,
           },
+          ...(payment.events?.length ? pushEvent("called_again") : {}),
         },
         { new: true },
       );
@@ -1116,6 +1397,7 @@ exports.updateCallRequest = async (req, res) => {
     }
     // NEW: payment — accept hua to note, decline / cancel par paisa wapas
     let refunded = null;
+    let kept = null; // NEW (31 Dec)
     try {
       if (status === "accepted") {
         await ConsultantPayment.updateOne(
@@ -1128,7 +1410,14 @@ exports.updateCallRequest = async (req, res) => {
           kind: "call",
           status: "used",
         });
-        if (paid)
+        // NEW (31 Dec): new app — declined / cancelled: the payment is kept for the user
+        // (call again after 10 min, reschedule, or refund). The user gets the notification.
+        if (paid && paid.keepOnMiss)
+          kept = await holdForRetry(
+            paid._id,
+            status === "declined" ? "declined" : "cancelled",
+          );
+        if (paid && !kept)
           refunded = await refundIfCallNotStarted(
             paid,
             status === "declined" ? "Consultant declined" : "Call cancelled",
@@ -1137,7 +1426,7 @@ exports.updateCallRequest = async (req, res) => {
     } catch (e) {
       console.error("consultant call payment error:", e.message);
     }
-    if (status === "declined") {
+    if (status === "declined" && !kept) {
       notify({
         senderId: req.userId,
         receiverId: doc.from,
@@ -1255,6 +1544,7 @@ exports.createCallOrder = async (req, res) => {
       consultantShare: shareOf(price), // NEW
       orderId: order.id,
       refundByRequest: req.body?.refundByRequest === true, // NEW: naya app refund card dikhata hai
+      keepOnMiss: req.body?.keepOnMiss === true, // NEW (31 Dec): missed call = kept for retry
     });
     res.status(201).json({
       success: true,
@@ -1300,7 +1590,17 @@ const extensionQuote = async (req) => {
   }).lean();
   if (!base)
     return { error: [409, "The payment for this call was not found."] };
-  const perMinute = (base.price || 0) / Math.max(1, base.minutes || 1);
+  // NEW (31 Dec): free call for the remaining time of a dropped call — extension at the
+  // rate of the original paid call (never free)
+  let rateOf = base;
+  if (base.makeupOf) {
+    const orig = await ConsultantPayment.findById(base.makeupOf)
+      .select("price minutes")
+      .lean();
+    if (!orig) return { error: [409, "The payment for this call was not found."] };
+    rateOf = orig;
+  }
+  const perMinute = (rateOf.price || 0) / Math.max(1, rateOf.minutes || 1);
   const price = Math.max(1, Math.round(perMinute * minutes));
   // UPDATED: 25% price ke andar se
   return {
@@ -1450,6 +1750,13 @@ exports.releasePayment = async (req, res) => {
       return reply(doc);
     if (doc.kind !== "call" || !["paid", "used"].includes(doc.status))
       return fail(res, 409, "This payment cannot be refunded.");
+    // NEW (31 Dec): free call for the rest of a dropped call — the refund belongs to the paid call
+    if (doc.makeupOf)
+      return fail(
+        res,
+        409,
+        "This was a free call for the rest of your earlier call. Ask for a refund of that paid call in Refunds.",
+      );
     // room band karo — par sirf tab jab call kabhi shuru nahi hui
     if (doc.room) {
       const room = await ConsultantCall.findById(doc.room)
@@ -1472,9 +1779,353 @@ exports.releasePayment = async (req, res) => {
     }
     const out = await refundIfCallNotStarted(doc, "Call was not connected");
     if (!out) return fail(res, 409, "This payment cannot be refunded.");
+    // NEW (31 Dec): user chose a refund — a rescheduled (already paid) booking is not needed now
+    const bks = await ConsultantBooking.find({
+      payment: doc._id,
+      status: "confirmed",
+    }).lean();
+    if (bks.length) {
+      await ConsultantBooking.updateMany(
+        { _id: { $in: bks.map((b) => b._id) }, status: "confirmed" },
+        { status: "cancelled" },
+      );
+      bks.forEach((bk) => {
+        emitTo(bk.consultantUser, "consultant:booking-update", {
+          bookingId: String(bk._id),
+          status: "cancelled",
+        });
+        notify({
+          senderId: req.userId,
+          receiverId: bk.consultantUser,
+          type: "consultant_booking",
+          message: `Booking on ${bk.dateKey} at ${bk.time} was cancelled.`,
+        });
+      });
+    }
     reply(out);
   } catch (error) {
     serverError(res, "Release Payment Error", error);
+  }
+};
+
+// ================= NEW (31 Dec 2026): MISSED / FAILED CALL — KEPT PAYMENT =================
+// Consultant did not answer in 2 minutes, declined, or the call failed before it connected:
+// the payment is kept. The user can call again without paying (10 min after a ring),
+// reschedule (already paid), or ask for a refund (release + refund request, as before).
+// A paid call that connected and then got cut off: a free call for the unused minutes.
+const DROP_REASONS = ["dropped", "failed", "remote"];
+const keptView = async (p) => {
+  const c = await Consultant.findById(p.consultant)
+    .select("name active")
+    .lean()
+    .catch(() => null);
+  const last = (p.events || [])[(p.events || []).length - 1];
+  return {
+    paymentId: String(p._id),
+    consultantId: String(p.consultant),
+    consultantName: c?.name || "Consultant",
+    consultantActive: !!c?.active,
+    packageId: p.packageId || "",
+    packageLabel: p.packageLabel || "",
+    minutes: p.minutes,
+    price: p.price,
+    amount: p.amount,
+    methodLabel: refunds.methodLabel(p.method),
+    retryAfter: p.retryAfter || null,
+    holdUntil: p.holdUntil || null,
+    reason: last?.kind || "",
+    makeupOf: p.makeupOf ? String(p.makeupOf) : "",
+    booking: p.booking ? String(p.booking) : "",
+    refundRequests: requestsEnabled(),
+    refundWaitHours: REFUND_WAIT_HOURS(),
+    retryWaitMinutes: RETRY_WAIT_MINUTES(),
+    serverTime: new Date(), // the app counts down from this (phone clock can be wrong)
+  };
+};
+
+// POST /consultants/pay/:paymentId/hold  body: { reason: no_answer|declined|failed|cancelled }
+exports.holdPayment = async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    if (!isId(paymentId)) return fail(res, 400, "Invalid payment.");
+    const reason = String(req.body?.reason || "failed");
+    const doc = await ConsultantPayment.findOne({
+      _id: paymentId,
+      user: req.userId,
+      kind: "call",
+    }).lean();
+    if (!doc) return fail(res, 404, "Payment not found.");
+    // stop the ring on the consultant side
+    if (doc.callRequest) {
+      const cr = await ConsultantCallRequest.findOneAndUpdate(
+        { _id: doc.callRequest, from: req.userId, status: "pending" },
+        { status: reason === "cancelled" ? "cancelled" : "missed" },
+        { new: true },
+      ).catch(() => null);
+      if (cr)
+        emitTo(cr.consultantUser, "consultant:call-update", {
+          _id: String(cr._id),
+          status: cr.status,
+        });
+    }
+    const out = await holdForRetry(doc._id, reason);
+    if (!out) {
+      const now = await ConsultantPayment.findById(doc._id).lean();
+      if (now?.startedAt)
+        return fail(res, 409, "This call was connected, so it is not a missed call.");
+      return fail(
+        res,
+        409,
+        "This call can no longer be called again. Open My sessions to see what happened.",
+      );
+    }
+    res.status(200).json({ success: true, data: await keptView(out) });
+  } catch (error) {
+    serverError(res, "Hold Payment Error", error);
+  }
+};
+
+// POST /consultants/pay/:paymentId/reschedule  body: { dateKey, time, reminder }
+// A kept (already paid) call gets a new time. No new payment.
+exports.reschedulePayment = async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    if (!isId(paymentId)) return fail(res, 400, "Invalid payment.");
+    const p = await ConsultantPayment.findOne({
+      _id: paymentId,
+      user: req.userId,
+      kind: "call",
+      status: "paid",
+      startedAt: null,
+    }).lean();
+    if (!p)
+      return fail(
+        res,
+        409,
+        "This call cannot be rescheduled. Open My sessions to see what happened.",
+      );
+    const c = await findActiveConsultant(p.consultant);
+    if (!c)
+      return fail(
+        res,
+        404,
+        "This consultant is no longer available. You can ask for a refund.",
+      );
+    const dateKey = String(req.body?.dateKey || "");
+    const time = String(req.body?.time || "");
+    if (!TIME_SLOTS.includes(time))
+      return fail(res, 400, "Choose a valid time slot.");
+    const diff = dayDiff(dateKey);
+    if (!(diff >= -1 && diff <= 7))
+      return fail(res, 400, "Choose a date within the next 7 days.");
+    const start = reminders.startOf({ dateKey, time });
+    if (!start || +start <= Date.now())
+      return fail(res, 400, "That time has passed. Choose another date or time.");
+
+    // earlier time of this call (an old reschedule, or the booking it was paid for)
+    const old = await ConsultantBooking.find({
+      user: req.userId,
+      status: "confirmed",
+      $or: [{ payment: p._id }, ...(p.booking ? [{ _id: p.booking }] : [])],
+    }).lean();
+    const same = old.find((b) => b.dateKey === dateKey && b.time === time);
+    if (same)
+      return res
+        .status(200)
+        .json({ success: true, message: "Already booked for this time.", data: same });
+
+    const userName = await nameOf(req);
+    let booking;
+    try {
+      booking = await ConsultantBooking.create({
+        consultant: c._id,
+        consultantUser: c.user,
+        consultantName: c.name,
+        user: req.userId,
+        userName,
+        dateKey,
+        time,
+        packageId: p.packageId,
+        packageLabel: p.packageLabel,
+        minutes: p.minutes,
+        price: p.price,
+        platformFee: p.platformFee,
+        paymentStatus: "paid",
+        payment: p._id,
+        rescheduled: true,
+        reminder: req.body?.reminder !== false,
+      });
+    } catch (e) {
+      if (e?.code === 11000)
+        return fail(res, 409, "This slot is already booked. Choose another time.");
+      throw e;
+    }
+    const kept = await ConsultantPayment.findOneAndUpdate(
+      { _id: p._id, status: "paid", startedAt: null },
+      {
+        $set: {
+          booking: booking._id,
+          holdUntil: new Date(
+            Math.max(
+              +start + RETRY_HOLD_HOURS() * 3600000,
+              +new Date(p.holdUntil || 0),
+            ),
+          ),
+        },
+        ...pushEvent("rescheduled", `${dateKey} ${time}`),
+      },
+      { new: true },
+    ).lean();
+    if (!kept) {
+      await ConsultantBooking.updateOne(
+        { _id: booking._id },
+        { status: "cancelled" },
+      );
+      return fail(
+        res,
+        409,
+        "This call cannot be rescheduled now. Open My sessions to see what happened.",
+      );
+    }
+    if (old.length)
+      await ConsultantBooking.updateMany(
+        { _id: { $in: old.map((b) => b._id) }, status: "confirmed" },
+        { status: "cancelled" },
+      );
+
+    const when = reminders.whenText(start);
+    emitTo(c.user, "consultant:booking-update", {
+      bookingId: String(booking._id),
+      status: "confirmed",
+    });
+    notify({
+      senderId: req.userId,
+      receiverId: c.user,
+      type: "consultant_booking",
+      message: `${userName || "Someone"} rescheduled their paid ${p.minutes} min call with you to ${when}.`,
+    });
+    notify({
+      senderId: c.user,
+      receiverId: req.userId,
+      type: "consultant_booking",
+      message: `Your ${p.minutes} min call with ${c.name} is rescheduled to ${when}. It is already paid, so you will not pay again.${
+        booking.reminder ? " We will remind you 1 hour and 10 minutes before." : ""
+      }`,
+    });
+    res.status(201).json({
+      success: true,
+      message: "Call rescheduled.",
+      data: booking,
+    });
+  } catch (error) {
+    serverError(res, "Reschedule Call Error", error);
+  }
+};
+
+// POST /consultants/pay/:paymentId/makeup
+// A paid call that connected and then got cut off: a free call for the unused minutes
+// (once per call, within RETRY_HOLD_HOURS). Then the same buttons as a missed call.
+exports.makeupCall = async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    if (!isId(paymentId)) return fail(res, 400, "Invalid payment.");
+    const p = await ConsultantPayment.findOne({
+      _id: paymentId,
+      user: req.userId,
+      kind: "call",
+      status: "used",
+      startedAt: { $ne: null },
+    })
+      .populate("session", "usedSeconds extendedSeconds reason createdAt")
+      .lean();
+    if (!p)
+      return fail(
+        res,
+        409,
+        "Only a paid call that connected and then got cut off can be continued for free.",
+      );
+    const existing = await ConsultantPayment.findOne({ makeupOf: p._id }).lean();
+    if (existing) {
+      if (existing.status === "paid")
+        return res.status(200).json({ success: true, data: await keptView(existing) });
+      return fail(res, 409, "The free call for the rest of this call was already used.");
+    }
+    if (p.makeupOf)
+      return fail(res, 409, "This free call cannot be continued again. You can ask for a refund.");
+    const se = p.session && typeof p.session === "object" ? p.session : null;
+    if (!se) return fail(res, 409, "Please wait a moment and try again.");
+    if (!DROP_REASONS.includes(se.reason))
+      return fail(res, 409, "Only a call that got cut off can be continued for free.");
+    if (+new Date(se.createdAt) < Date.now() - RETRY_HOLD_HOURS() * 3600000)
+      return fail(
+        res,
+        409,
+        `A call can be continued for free within ${RETRY_HOLD_HOURS()} hours.`,
+      );
+    if (await ConsultantRefundRequest.exists({ payment: p._id }))
+      return fail(res, 409, "You have asked for a refund for this call.");
+    const paidSeconds = p.minutes * 60 + (Number(se.extendedSeconds) || 0);
+    const minutes = Math.floor((paidSeconds - (Number(se.usedSeconds) || 0)) / 60);
+    if (minutes < 1)
+      return fail(res, 409, "Less than a minute of this call was left.");
+    const c = await findActiveConsultant(p.consultant);
+    if (!c)
+      return fail(res, 404, "This consultant is no longer available. You can ask for a refund.");
+    const now = new Date();
+    let doc;
+    let created = true;
+    try {
+      doc = await ConsultantPayment.create({
+        user: req.userId,
+        consultant: c._id,
+        consultantUser: c.user,
+        kind: "call",
+        packageId: p.packageId,
+        packageLabel: `Rest of your call (${minutes} min)`,
+        minutes: Math.min(minutes, 120),
+        price: 0,
+        platformFee: 0,
+        amount: 0,
+        consultantShare: 0,
+        orderId: `makeup_${p._id}`,
+        status: "paid",
+        method: p.method || "",
+        keepOnMiss: true,
+        makeupOf: p._id,
+        retryAfter: now,
+        holdUntil: new Date(+now + RETRY_HOLD_HOURS() * 3600000),
+        events: [
+          {
+            kind: "dropped",
+            at: se.createdAt,
+            note: `Talked ${talkText(se.usedSeconds)} of ${Math.round(paidSeconds / 60)} min`,
+          },
+        ],
+      });
+    } catch (e) {
+      if (e?.code !== 11000) throw e;
+      created = false; // double tap: the first one made it
+      doc = await ConsultantPayment.findOne({ makeupOf: p._id });
+      if (!doc || doc.status !== "paid")
+        return fail(res, 409, "The free call for the rest of this call was already used.");
+    }
+    if (created) {
+      await ConsultantPayment.updateOne(
+        { _id: p._id },
+        pushEvent("makeup", `${minutes} min free`),
+      ).catch(() => {});
+      notifyUser(
+        req.userId,
+        `Your call with ${c.name} got cut off. You can call again for the remaining ${minutes} min without paying, or reschedule it, within ${RETRY_HOLD_HOURS()} hours in Employment > Consultants > My sessions.`,
+        c.user,
+      );
+    }
+    res.status(201).json({
+      success: true,
+      data: await keptView(doc.toObject ? doc.toObject() : doc),
+    });
+  } catch (error) {
+    serverError(res, "Continue Call Error", error);
   }
 };
 
@@ -1595,6 +2246,16 @@ exports.createRefundRequest = async (req, res) => {
       reason: String(req.body?.reason || ""),
       details: req.body?.details,
     });
+    // NEW (31 Dec): refund asked for a call that got cut off — its unused free call ends
+    // (the admin decides the money instead). Plus a call-log notification for the user.
+    ConsultantPayment.findOneAndUpdate(
+      { makeupOf: r.payment, status: "paid", startedAt: null },
+      { $set: { status: "failed", holdUntil: null }, ...pushEvent("expired", "Refund asked") },
+    ).catch(() => {});
+    notifyUser(
+      req.userId,
+      `Refund request sent for ₹${refunds.toRupees(r.amount)} (call with ${r.consultantName || "the consultant"}). You will get a notification when the admin decides.`,
+    );
     res.status(201).json({
       success: true,
       message:

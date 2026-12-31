@@ -2,6 +2,8 @@
 //
 // GET /api/search?q=&type=all|users|posts|sangh|locations|jobs|tirths&page=&limit=&accountType=user|business|sadhu|tirth|people
 // GET /api/search/location-posts?city=&page=&limit=
+// 31 Dec (Explore place filters): type=users|jobs|tirths also take &city=,
+// which keeps only rows at that place; the answer then carries `city`.
 //
 // Response shapes follow claude-apps -dev -processs/api-contract-2.2.0.md.
 // Text is matched with an escaped, case-insensitive "contains" regex, which
@@ -67,8 +69,22 @@ const blockedIdsFor = async (userId) => {
     .filter(Boolean);
 };
 
+// ───────────────────────── place filter (31 Dec) ─────────────────────────
+// One city / place name: whole-value match for city fields, and a whole-word
+// match inside free-text places such as a job's "Pune, Maharashtra".
+// Delimiters instead of \b so Hindi / Gujarati names match too.
+const PLACE_EDGE = "[\\s,.;:/()|-]";
+const placeMatchers = (city) => {
+  const clean = cleanQuery(city);
+  if (!clean) return null;
+  return {
+    exact: buildExactRegex(clean),
+    word: new RegExp(`(^|${PLACE_EDGE})${escapeRegex(clean)}($|${PLACE_EDGE})`, "i"),
+  };
+};
+
 // ───────────────────────── users ─────────────────────────
-const searchUsersList = async ({ q, skip, limit, blocked, accountType }) => {
+const searchUsersList = async ({ q, skip, limit, blocked, accountType, city }) => {
   const rx = buildContainsRegex(q);
   const filter = {
     accountStatus: { $nin: ["deactivated", "merged"] },
@@ -79,6 +95,13 @@ const searchUsersList = async ({ q, skip, limit, blocked, accountType }) => {
     // old accounts may have no accountType at all: they are people too
     filter.$and = [
       { $or: [{ accountType: { $in: PEOPLE_TYPES } }, { accountType: { $exists: false } }, { accountType: null }] },
+    ];
+  }
+  const place = placeMatchers(city);
+  if (place) {
+    filter.$and = [
+      ...(filter.$and || []),
+      { $or: [{ "location.city": place.exact }, { "location.district": place.exact }] },
     ];
   }
   if (rx) {
@@ -328,9 +351,11 @@ const searchLocationsList = async ({ q, skip, limit }) => {
 };
 
 // ───────────────────────── jobs ─────────────────────────
-const searchJobsList = async ({ q, skip, limit }) => {
+const searchJobsList = async ({ q, skip, limit, city }) => {
   const rx = buildContainsRegex(q);
   const filter = {};
+  const place = placeMatchers(city);
+  if (place) filter.location = place.word;
   if (rx) {
     filter.$or = [
       { jobName: rx },
@@ -366,9 +391,13 @@ const searchJobsList = async ({ q, skip, limit }) => {
 // Same rows as the Tirth list (GET /api/tirth/get): every Tirth that is not
 // deleted, in the same card shape, so the Explore "Tirth" chip shows the
 // stored Tirths and opens TirthFullProfile.
-const searchTirthsList = async ({ q, skip, limit }) => {
+const searchTirthsList = async ({ q, skip, limit, city }) => {
   const rx = buildContainsRegex(q);
   const filter = { status: { $ne: "inactive" } };
+  const place = placeMatchers(city);
+  if (place) {
+    filter.$and = [{ $or: [{ "address.city": place.exact }, { "address.district": place.exact }] }];
+  }
   if (rx) {
     filter.$or = [
       { "basic.name": rx },
@@ -422,6 +451,7 @@ const search = asyncHandler(async (req, res) => {
   const type = normalizeType(req.query.type);
   const q = cleanQuery(req.query.q);
   const accountType = String(req.query.accountType || "").trim().toLowerCase();
+  const city = cleanQuery(req.query.city); // 31 Dec: place filter
   const me = req.user?._id;
   const blocked = await blockedIdsFor(me);
 
@@ -470,8 +500,11 @@ const search = asyncHandler(async (req, res) => {
       accountType,
       cursor,
       mediaOnly,
+      city,
     });
     out.page = page;
+    // the app checks this to know the server applied the place filter
+    if (city && ["users", "jobs", "tirths"].includes(type)) out.city = city;
     out.hasMore = hasMore;
     out[runner.key] = items;
     if (type === "posts") out.nextCursor = nextCursor || null; // 2.2.8 item 4

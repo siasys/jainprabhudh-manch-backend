@@ -12,10 +12,15 @@ const GAMES = {
   chroma: { maxLevel: 500, maxScore: 500 },
   xox: { maxLevel: 500, maxScore: 30 },
   jaingyan: { maxLevel: 100, maxScore: 150 },
+  // 31 Dec 2026: Number Path (the "Zip" game) and Arrow Exit (the "Arrow
+  // Escape" game). Starlink Trail left the app's hub but stays here, so its
+  // saved results, points and leaderboard rows keep counting.
+  zip: { maxLevel: 500, maxScore: 300 },
+  arrow: { maxLevel: 500, maxScore: 300 },
 };
 
 // Jain Gyan counts 3x and its win bonus is doubled, so it earns the most.
-const POINT_SCALE = { inkslash: 1, starlink: 1, pulse: 1, chroma: 0.2, xox: 1, jaingyan: 3 };
+const POINT_SCALE = { inkslash: 1, starlink: 1, pulse: 1, chroma: 0.2, xox: 1, jaingyan: 3, zip: 1, arrow: 1 };
 const MAX_POINTS_SCORE = 400;
 const MAX_POINTS_BY_GAME = { jaingyan: 450 };
 const WIN_BONUS_PER_LEVEL = 10;

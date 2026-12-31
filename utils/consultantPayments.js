@@ -34,6 +34,13 @@ const REFUND_WINDOW_DAYS = () =>
 // a connected call that dropped can be sent for admin review within this many days
 const REVIEW_WINDOW_DAYS = () =>
   Math.max(1, Number(process.env.CONSULTANT_REVIEW_WINDOW_DAYS) || 7);
+// NEW (31 Dec): missed / failed call (never connected) — the payment is kept for the user.
+// They can call again without paying after RETRY_WAIT_MINUTES, or reschedule, or ask for a refund.
+// Not used within CONSULTANT_RETRY_HOLD_HOURS -> the normal flow above (refund request / auto refund).
+const RETRY_WAIT_MINUTES = () =>
+  envNum(process.env.CONSULTANT_RETRY_WAIT_MINUTES, 10);
+const RETRY_HOLD_HOURS = () =>
+  Math.max(1, Number(process.env.CONSULTANT_RETRY_HOLD_HOURS) || 24);
 // "26 Dec, 4:30 pm" in India time (server messages)
 const indiaTime = (d) =>
   new Date(d).toLocaleString("en-IN", {
@@ -237,9 +244,17 @@ const markNotConnected = async (
 const byRequest = (doc) => !!doc?.refundByRequest && requestsEnabled();
 const returnPayment = async (paymentDocId, reason) => {
   const doc = await ConsultantPayment.findById(paymentDocId)
-    .select("refundByRequest")
+    .select("refundByRequest makeupOf")
     .lean();
   if (!doc) return null;
+  // NEW (31 Dec): free call for the rest of a dropped call — nothing was paid for it,
+  // so nothing to refund: it just ends (the paid call itself can still be sent for review)
+  if (doc.makeupOf)
+    return ConsultantPayment.findOneAndUpdate(
+      { _id: doc._id, status: { $in: ["paid", "used"] }, startedAt: null },
+      { $set: { status: "failed", holdUntil: null }, ...pushEvent("expired", reason) },
+      { new: true },
+    );
   return byRequest(doc)
     ? markNotConnected(paymentDocId, reason)
     : refundPayment(paymentDocId, reason);
@@ -264,6 +279,123 @@ const refundIfCallNotStarted = async (payment, reason) => {
   return returnPayment(payment._id, reason); // UPDATED: request ya auto refund
 };
 
+// ---------- NEW (31 Dec): missed / failed call — payment is kept for the user ----------
+// Only for payments of the new app (keepOnMiss). The user gets: call again without paying
+// (from retryAfter = 10 min after a ring), reschedule (already paid), or ask for a refund.
+// Never for a call that connected. Not used by holdUntil -> normal refund flow (sweeper).
+const HOLD_REASONS = ["no_answer", "declined", "failed", "cancelled"];
+const MAX_EVENTS = 30;
+const pushEvent = (kind, note = "", at = new Date()) => ({
+  $push: {
+    events: {
+      $each: [{ kind, at, note: String(note || "").slice(0, 160) }],
+      $slice: -MAX_EVENTS,
+    },
+  },
+});
+const consultantNameOf = async (doc) => {
+  try {
+    const { Consultant } = require("../model/Rojgar Modal/ConsultantModel");
+    const c = await Consultant.findById(doc.consultant).select("name").lean();
+    return c?.name || "the consultant";
+  } catch {
+    return "the consultant";
+  }
+};
+// user's notification (call log) after a kept call
+const heldText = (doc, reason, name) => {
+  const what =
+    reason === "no_answer"
+      ? `${name} did not answer your video call.`
+      : reason === "declined"
+        ? `${name} could not take your video call right now.`
+        : reason === "cancelled"
+          ? `You cancelled your video call with ${name} before it connected.`
+          : `Your video call with ${name} could not connect.`;
+  const again =
+    doc.retryAfter && +new Date(doc.retryAfter) > Date.now()
+      ? `call again without paying from ${indiaTime(doc.retryAfter)}`
+      : "call again without paying";
+  return `${what} Your ₹${doc.amount} is safe. You can ${again}, reschedule, or ask for a refund in Employment > Consultants > My sessions.`;
+};
+const holdForRetry = async (
+  paymentDocId,
+  reason = "failed",
+  { notify = true } = {},
+) => {
+  const why = HOLD_REASONS.includes(reason) ? reason : "failed";
+  const doc = await ConsultantPayment.findById(paymentDocId).lean();
+  if (
+    !doc ||
+    doc.kind !== "call" ||
+    !["paid", "used"].includes(doc.status) ||
+    doc.startedAt
+  )
+    return null;
+  if (doc.room) {
+    const room = await ConsultantCall.findById(doc.room)
+      .select("startedAt")
+      .lean()
+      .catch(() => null);
+    if (room?.startedAt) {
+      // it did connect: never a free retry
+      await ConsultantPayment.updateOne(
+        { _id: doc._id, startedAt: null },
+        { $set: { startedAt: room.startedAt } },
+      );
+      return null;
+    }
+    await ConsultantCall.updateOne(
+      { _id: doc.room, startedAt: null, endedAt: null },
+      { $set: { endedAt: new Date() } },
+    ).catch(() => {});
+  }
+  const now = new Date();
+  // 10 min wait only after a real ring (status "used" = consultant was called)
+  const rung = doc.status === "used";
+  const retryAfter = rung
+    ? new Date(+now + RETRY_WAIT_MINUTES() * 60000)
+    : doc.retryAfter && +new Date(doc.retryAfter) > +now
+      ? doc.retryAfter
+      : now;
+  const holdUntil = new Date(
+    Math.max(+now + RETRY_HOLD_HOURS() * 3600000, +new Date(doc.holdUntil || 0)),
+  );
+  // the same thing told twice (double tap, or the server already did it): no second log line
+  const last = (doc.events || [])[(doc.events || []).length - 1];
+  const repeat =
+    !rung && !!last && last.kind === why && +now - +new Date(last.at) < 120000;
+  // only from the state read above: two taps at once = one change, one log line
+  const out = await ConsultantPayment.findOneAndUpdate(
+    {
+      _id: doc._id,
+      status: doc.status,
+      room: doc.room || "",
+      updatedAt: doc.updatedAt,
+      startedAt: null,
+    },
+    {
+      $set: { status: "paid", room: "", callRequest: null, retryAfter, holdUntil },
+      ...(repeat ? {} : pushEvent(why, "", now)),
+    },
+    { new: true },
+  ).lean();
+  if (!out) {
+    // someone else changed it first: if it is kept now, that is the answer
+    const now2 = await ConsultantPayment.findById(doc._id).lean();
+    return now2?.status === "paid" && now2.holdUntil && !now2.room && !now2.startedAt
+      ? now2
+      : null;
+  }
+  if (notify && !repeat)
+    notifyUser(
+      out.user,
+      heldText(out, why, await consultantNameOf(out)),
+      out.consultantUser,
+    );
+  return out;
+};
+
 // ---------- Purane atke payments ka auto refund ----------
 // (consultant ne call nahi uthayi, tab band kar di, ya verify ke time internet gaya)
 const STALE_MS = 20 * 60000;
@@ -274,15 +406,24 @@ const sweepStalePayments = async (extra = {}) => {
   try {
     const cutoff = new Date(Date.now() - STALE_MS);
     // 1) call ka payment hua, par call connect nahi hui
+    // UPDATED (31 Dec): missed / failed call ka rakha hua payment (holdUntil) us time tak nahi chhoota
     const calls = await ConsultantPayment.find({
       ...extra,
       kind: "call",
       status: { $in: ["paid", "used"] },
       startedAt: null,
       updatedAt: { $lt: cutoff },
+      $or: [{ holdUntil: null }, { holdUntil: { $lt: new Date() } }],
     }).limit(20);
-    for (const p of calls)
+    for (const p of calls) {
+      // NEW (31 Dec): new app (keepOnMiss), not kept yet (e.g. app closed while ringing) -> keep it
+      // for the user first; only a kept call that was not used in time goes to the refund flow
+      if (p.keepOnMiss && !p.holdUntil) {
+        const kept = await holdForRetry(p._id, "failed").catch(() => null);
+        if (kept) continue;
+      }
       await refundIfCallNotStarted(p, "Call was not connected").catch(() => {});
+    }
 
     // 2) extension ka payment hua, par time nahi badha
     const exts = await ConsultantPayment.find({
@@ -380,6 +521,11 @@ module.exports = {
   REFUND_WAIT_HOURS, // NEW
   REFUND_WINDOW_DAYS, // NEW
   REVIEW_WINDOW_DAYS, // NEW
+  RETRY_WAIT_MINUTES, // NEW (31 Dec)
+  RETRY_HOLD_HOURS, // NEW (31 Dec)
+  HOLD_REASONS, // NEW (31 Dec)
+  holdForRetry, // NEW (31 Dec)
+  pushEvent, // NEW (31 Dec)
   indiaTime, // NEW
   refundPayment,
   refundIfCallNotStarted,

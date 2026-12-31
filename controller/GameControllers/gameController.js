@@ -39,6 +39,9 @@ async function profilePayload(profile, now = Date.now()) {
     losses: p.losses || 0,
     level: levelFromPoints(p.points || 0),
     perGame: p.perGame || {},
+    // 31 Dec 2026: the game ids this server accepts. The app holds results
+    // of newer games on the phone until their id is listed here.
+    games: Object.keys(GAMES),
     rank: await rankOf(p, "all", wk),
     weekRank: current ? await rankOf(p, "week", wk) : null,
   };

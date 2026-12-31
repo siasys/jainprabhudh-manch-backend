@@ -9,6 +9,7 @@ const {
 const {
   paymentRequired,
   returnPayment, // UPDATED (25 Dec): refund request ya auto refund
+  notifyUser, // NEW (31 Dec): call log notification
 } = require("../../utils/consultantPayments");
 const router = express.Router();
 router.use((req, res, next) =>
@@ -270,6 +271,13 @@ router.post(
       { new: true },
     );
     if (!updated) return refuse(409, "Please try again");
+    // NEW (31 Dec): call log in the user's Notifications (paid extension)
+    if (payment)
+      notifyUser(
+        req.callUser,
+        `Your video call was extended by ${add} min. Paid ₹${payment.amount}.`,
+        payment.consultantUser,
+      );
     res.json({
       ok: true,
       minutes: updated.minutes,

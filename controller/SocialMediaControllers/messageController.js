@@ -21,6 +21,8 @@ const { sendPushToUsers } = require("../../config/firebaseAdmin");
 const { DISPLAY_NAME_FIELDS, displayNameOf } = require("../../utils/displayName");
 // 2.2.8 item 18: story replies show the story in the chat
 const { buildStoryReply, attachStoryState } = require("../../utils/storyReply");
+// 31 Dec: chat list row label for posts, Minis, stories, photos
+const { previewKindOf } = require("../../utils/chatPreview");
 
 exports.sharePost = async (req, res) => {
   try {
@@ -897,6 +899,12 @@ exports.getConversation = async (req, res) => {
           "last.receiver": 1,
           "last.message": 1,
           "last.createdAt": 1,
+          // 31 Dec: for previewKind (utils/chatPreview.js)
+          "last.post": 1,
+          "last.attachments.type": 1,
+          "last.storyReply.story": 1,
+          "last.storyReply.kind": 1,
+          "last.storyReply.text": 1,
         },
       },
     ]).allowDiskUse(true);
@@ -926,6 +934,12 @@ exports.getConversation = async (req, res) => {
         message: decrypt(r.last.message || ""),
         createdAt: r.last.createdAt,
         unreadCount: r.unreadCount,
+        // 31 Dec: new fields, older apps ignore them
+        previewKind: previewKindOf(r.last),
+        storyText:
+          r.last.storyReply && r.last.storyReply.story
+            ? String(r.last.storyReply.text || "")
+            : undefined,
       });
     }
 

@@ -40,5 +40,7 @@ const jobApplicationSchema = new mongoose.Schema(
 );
 
 jobApplicationSchema.index({ job: 1, applicant: 1 }, { unique: true });
+// 2.2.5 indexes (31 Dec): "my applications" list.
+jobApplicationSchema.index({ applicant: 1, createdAt: -1 }, { name: "applicant_1_createdAt_-1" });
 
 module.exports = mongoose.model("JobApplication", jobApplicationSchema);
