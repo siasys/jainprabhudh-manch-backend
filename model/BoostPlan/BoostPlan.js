@@ -98,5 +98,11 @@ const boostPlanSchema = new mongoose.Schema(
 // boostPlanSchema.index({ "targeting.states": 1 });
 // boostPlanSchema.index({ "targeting.districts": 1 });
 // boostPlanSchema.index({ "targeting.cities": 1 });
+// 2.2.5 indexes (31 Dec): active boosts (feed) and the expiry job (every minute).
+boostPlanSchema.index(
+  { status: 1, paymentStatus: 1, endDate: 1, startDate: 1 },
+  { name: "boost_active_window" },
+);
+boostPlanSchema.index({ endDate: 1 }, { name: "endDate_1" });
 
 module.exports = mongoose.model("BoostPlan", boostPlanSchema);

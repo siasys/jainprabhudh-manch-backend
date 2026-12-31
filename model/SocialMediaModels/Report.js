@@ -63,4 +63,8 @@ const reportSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+// 2.2.5 indexes (31 Dec): feed hides posts I reported; delete post removes its reports.
+reportSchema.index({ reportedBy: 1, postId: 1 }, { name: "report_by_post" });
+reportSchema.index({ postId: 1 }, { name: "postId_1" });
+
 module.exports = mongoose.model('Report', reportSchema);

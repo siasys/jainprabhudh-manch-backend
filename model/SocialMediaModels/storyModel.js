@@ -195,5 +195,7 @@ const storySchema = new mongoose.Schema({
 // ✅ NEW (2.2.0): story ring / archive queries filter by owner + date
 storySchema.index({ userId: 1, createdAt: -1 });
 storySchema.index({ createdAt: 1 });
+// 2.2.5 indexes (31 Dec): find the record that holds one story item (highlights, delete).
+storySchema.index({ "media._id": 1 }, { name: "media._id_1" });
 
 module.exports = mongoose.model("Story", storySchema);

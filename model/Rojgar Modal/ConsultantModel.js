@@ -96,6 +96,9 @@ const bookingSchema = new Schema(
     // NEW (25 Dec): booked-call reminders — set once when sent, so each goes only once
     remindedHourAt: { type: Date, default: null }, // "starts in 1 hour"
     remindedSoonAt: { type: Date, default: null }, // "starts in 10 minutes"
+    // NEW (31 Dec): call rescheduled after a missed / failed paid call — already paid, no new payment
+    payment: { type: ObjectId, ref: "RojgarConsultantPayment", default: null },
+    rescheduled: { type: Boolean, default: false },
     status: {
       type: String,
       enum: ["confirmed", "cancelled", "completed"],
@@ -189,7 +192,8 @@ const callRequestSchema = new Schema(
     platformFee: { type: Number, default: 0 },
     status: {
       type: String,
-      enum: ["pending", "accepted", "declined", "cancelled"],
+      // NEW (31 Dec): "missed" = consultant did not answer in 2 minutes (paid call is kept for retry)
+      enum: ["pending", "accepted", "declined", "cancelled", "missed"],
       default: "pending",
     },
     // 10 min baad apne aap DB se hat jayega
@@ -253,6 +257,24 @@ const paymentSchema = new Schema(
     // NEW (review): admin ne dropped call ka kuch paisa wapas diya (original payment mode me)
     reviewRefundAmount: { type: Number, default: undefined }, // ₹
     consultantShareBefore: { type: Number, default: undefined }, // ₹, review se pehle
+    // NEW (31 Dec): call missed / failed before it connected — the payment is kept for the user.
+    // retryAfter: from this time the user can call again without paying (10 min after the miss).
+    // holdUntil: the kept payment is not auto refunded before this time (then the normal refund flow).
+    keepOnMiss: { type: Boolean, default: false }, // new app: keep the payment instead of auto refund
+    // free call for the unused minutes of a paid call that connected and then dropped
+    // (amount 0, no Razorpay payment; points to the paid call)
+    makeupOf: { type: ObjectId, ref: "RojgarConsultantPayment", default: null, index: true },
+    retryAfter: { type: Date, default: null },
+    holdUntil: { type: Date, default: null },
+    // call log for the user (missed, failed, rescheduled …). Small, at most 30 items.
+    events: [
+      {
+        _id: false,
+        kind: { type: String, maxlength: 30 },
+        at: { type: Date, default: Date.now },
+        note: { type: String, maxlength: 160, default: "" },
+      },
+    ],
   },
   { timestamps: true },
 );
